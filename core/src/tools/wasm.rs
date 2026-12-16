@@ -1368,6 +1368,18 @@ mod tests {
     use crate::client::LlmClient;
     use crate::policy::Policy;
 
+    /// A tool response always carries `output`, a question or not.
+    #[test]
+    fn a_tool_response_needs_an_output() {
+        let question = serde_json::json!({
+            "question": { "title": "Run?", "options": [{ "id": "yes", "label": "Yes" }] }
+        });
+        let parse = |response: serde_json::Value| serde_json::from_value::<ToolOutput>(response);
+        assert!(parse(serde_json::json!({ "approval": question })).is_err());
+        let asked = parse(serde_json::json!({ "output": "", "approval": question })).unwrap();
+        assert!(asked.approval.is_some());
+    }
+
     #[test]
     fn binary_write_preserves_bytes_and_enforces_write_policy() {
         use sakanacode::tool::host::Host as _;

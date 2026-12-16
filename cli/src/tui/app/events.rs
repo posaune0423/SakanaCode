@@ -250,6 +250,8 @@ impl App {
             }
             // The only sender is this terminal, which already shows what it sent.
             EventMsg::UserMessage(_) => {}
+            // This terminal cannot answer a tool's question yet.
+            EventMsg::ApprovalRequested(_) => {}
         }
         self.follow_model_list();
     }

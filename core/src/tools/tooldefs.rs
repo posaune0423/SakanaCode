@@ -14,6 +14,7 @@ use super::ToolCapability;
 use crate::agent::AgentState;
 use crate::policy::Policy;
 use crate::project_config::ToolServiceActivation;
+use crate::protocol::ApprovalQuestion;
 
 /// Everything required for tool invocation.
 pub struct ToolArgs {
@@ -93,6 +94,20 @@ pub struct ToolOutput {
     /// event, or the transcript.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub images: Vec<String>,
+    /// Set when the tool asks the user a question instead of answering; the
+    /// other fields are then ignored.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approval: Option<ToolApproval>,
+}
+
+/// A tool's question to the user, with what the tool wants back with the
+/// answer.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct ToolApproval {
+    pub question: ApprovalQuestion,
+    /// The tool's own state, kept unread for the answer.
+    #[serde(default)]
+    pub resume: Value,
 }
 
 impl ToolOutput {
@@ -102,6 +117,7 @@ impl ToolOutput {
             exit_code: None,
             used: Vec::new(),
             images: Vec::new(),
+            approval: None,
         }
     }
 

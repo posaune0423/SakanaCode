@@ -246,6 +246,50 @@ impl UserInputPayload {
     }
 }
 
+/// A question a tool asks the user instead of returning a result.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize, TS)]
+#[ts(export)]
+pub struct ApprovalQuestion {
+    /// The asker's own name for this type of question; a frontend may choose
+    /// how to show it by this.
+    #[serde(default)]
+    pub kind: String,
+    pub title: String,
+    #[serde(default)]
+    pub body: String,
+    /// The answers offered. A question without any is refused.
+    pub options: Vec<ApprovalOption>,
+    /// The option that lets the call go ahead, when the asker names one: what
+    /// a host with no one to ask may answer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub proceed: Option<String>,
+    /// The asker's own data for a frontend that knows `kind`.
+    #[serde(default)]
+    pub details: serde_json::Value,
+}
+
+/// One answer an [`ApprovalQuestion`] offers. Only the asker knows what `id` means.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize, TS)]
+#[ts(export)]
+pub struct ApprovalOption {
+    pub id: String,
+    pub label: String,
+}
+
+/// A tool call waiting for the user's answer.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize, TS)]
+#[ts(export)]
+pub struct ApprovalRequest {
+    /// Names this question and no other.
+    pub approval_id: String,
+    /// The call that asked.
+    pub call_id: String,
+    pub tool: String,
+    pub args: String,
+    pub question: ApprovalQuestion,
+}
+
 /// Core → frontend. A payload tagged with the engine-selected correlation id.
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[ts(export)]
@@ -408,6 +452,11 @@ pub enum EventMsg {
         interrupted: bool,
         detail: String,
     },
+    /// A tool asked the user a question instead of answering. Its call ends
+    /// with a placeholder result and the turn goes on; the question stays
+    /// pending, across turns.
+    /// Boxed: it is several times the size of any other event.
+    ApprovalRequested(Box<ApprovalRequest>),
     /// Terminal: the turn finished with no further work.
     TurnComplete,
     /// Terminal: the turn was interrupted before finishing.
