@@ -382,6 +382,17 @@ pub fn new_session_id() -> String {
     format!("{:013}-{:08x}", now_millis(), rand::random::<u32>())
 }
 
+/// Whether `id` is a single, safe session file stem.
+///
+/// A session id becomes a file name under the workspace's session directory,
+/// so it allows only ASCII letters, digits, `-` and `_`.
+pub fn is_valid_session_id(id: &str) -> bool {
+    !id.is_empty()
+        && id
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
+}
+
 /// The epoch millis a core session id (`<millis>-<rand>`) carries.
 pub fn id_millis(id: &str) -> Option<u64> {
     id.split('-').next()?.parse().ok()
@@ -1296,5 +1307,15 @@ mod tests {
         assert_ne!(a, b);
         // Millis prefix keeps ids lexicographically time-ordered.
         assert!(a.len() >= 13 && a.contains('-'));
+    }
+
+    #[test]
+    fn session_ids_are_single_safe_file_stems() {
+        for id in ["a", "0", "chat-1", "0000000001000-abcdef01", "a_b-c"] {
+            assert!(is_valid_session_id(id), "{id}");
+        }
+        for id in ["", ".", "..", "a/b", "a\\b", "a b", "a.b", "a:b", "あ"] {
+            assert!(!is_valid_session_id(id), "{id}");
+        }
     }
 }

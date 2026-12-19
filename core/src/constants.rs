@@ -194,6 +194,15 @@ pub(crate) mod path {
     /// The credentials file; only builds without the `keychain` feature use it.
     #[cfg(not(feature = "keychain"))]
     pub const CREDENTIALS_FILE: &str = "credentials.json";
+
+    /// File name of the journal that records an in-progress session relocation.
+    pub const RELOCATION_JOURNAL: &str = "relocation.json";
+
+    /// File name of the lock that keeps a relocation destination single-owner.
+    pub const RELOCATION_LOCK: &str = "relocation.lock";
+
+    /// File name of the completed journal kept beside a relocated session.
+    pub const RELOCATED_FROM: &str = "relocated-from.json";
 }
 
 /// Limits for the session index and in-memory history.
