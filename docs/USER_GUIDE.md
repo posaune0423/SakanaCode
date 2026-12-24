@@ -306,7 +306,7 @@ For skills with the same name, project skills take priority over user skills; wi
 
 The standard `sakana` permission flags also apply to `acp`. The default is `workspace-write`. The working directory comes from the client's session request.
 
-If a workspace has unreviewed repository prompts, Sakana Code asks for approval when you send the first prompt. The decision is shared with the interactive CLI. If the client does not support trust forms, Sakana Code refuses to open the session. Open the workspace in the interactive CLI to review the prompts, then restart the ACP agent.
+If a workspace has unreviewed repository prompts, Sakana Code asks for approval when you send the first prompt. The decision is shared with the interactive CLI. If the client does not support trust forms, Sakana Code refuses the prompt and sends nothing to the model. Open the workspace in the interactive CLI to review the prompts, then restart the ACP agent.
 
 Clients can resume a saved session in the same workspace after restarting the agent. The agent restores the model context without replaying the transcript to the client.
 

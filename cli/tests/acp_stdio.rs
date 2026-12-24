@@ -18,7 +18,6 @@ async fn acp_over_stdio_checks_trust_streams_tools_and_cancels() {
     let home = dir.path().join("home");
     std::fs::create_dir(&cwd).unwrap();
     std::fs::create_dir(&home).unwrap();
-    std::fs::write(cwd.join("AGENTS.md"), "Workspace prompt for ACP testing.").unwrap();
     std::fs::write(cwd.join("notes.md"), "loopback fixture").unwrap();
 
     let model = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -72,6 +71,7 @@ async fn acp_over_stdio_checks_trust_streams_tools_and_cancels() {
     let session = opened["result"]["sessionId"].as_str().expect("session id");
     let transcript = cwd.join(format!(".sakana/sessions/{session}.jsonl"));
     assert!(!transcript.exists());
+    std::fs::write(cwd.join("AGENTS.md"), "Workspace prompt for ACP testing.").unwrap();
     let prompt = |id, text| {
         request(
             id,
@@ -90,6 +90,10 @@ async fn acp_over_stdio_checks_trust_streams_tools_and_cancels() {
     assert_eq!(ask["method"], "elicitation/create", "{ask}");
     assert_eq!(ask["params"]["sessionId"], session);
     assert!(ask["params"].get("requestId").is_none());
+    assert!(!transcript.exists());
+    assert!(timeout(Duration::from_millis(75), model.accept())
+        .await
+        .is_err());
     send(
         &mut input,
         json!({"jsonrpc": "2.0", "id": ask["id"], "result": {"action": "decline"}}),
@@ -140,6 +144,7 @@ async fn acp_over_stdio_checks_trust_streams_tools_and_cancels() {
     assert!(transcript.is_file());
     assert!(body.contains("Updated workspace prompt."), "{body}");
     assert!(!body.contains("local-fixture") && !body.contains("private-"));
+    assert!(!body.contains("Cancel trust"), "{body}");
     sse(
         first,
         &[
@@ -325,7 +330,7 @@ async fn acp_streams_searches_between_text_and_closes_an_open_search_on_cancel()
     assert!(body.contains("web_search"), "{body}");
     sse(
         socket,
-        &[before, start.clone(), completed, details, after],
+        &[before, start.clone(), completed, after, details],
         true,
     )
     .await;
@@ -340,9 +345,14 @@ async fn acp_streams_searches_between_text_and_closes_an_open_search_on_cancel()
     let ended = session_update(&mut output).await;
     assert_eq!(ended["sessionUpdate"], "tool_call_update");
     assert_eq!(ended["toolCallId"], opened["toolCallId"]);
-    assert_eq!(ended["title"], "Web search loopback fixture");
+    assert_eq!(ended["title"], "Web search");
     assert_eq!(ended["status"], "completed");
     assert_eq!(session_update(&mut output).await["content"]["text"], answer);
+    let enriched = session_update(&mut output).await;
+    assert_eq!(enriched["toolCallId"], opened["toolCallId"]);
+    assert_eq!(enriched["title"], "Web search loopback fixture");
+    assert_eq!(enriched["rawInput"]["query"], "loopback fixture");
+    assert!(enriched.get("status").is_none());
     assert_eq!(
         response(&mut output, 3).await["result"]["stopReason"],
         "end_turn"
@@ -379,6 +389,98 @@ async fn session_update(output: &mut Lines<BufReader<ChildStdout>>) -> Value {
     let frame = receive(output).await;
     assert_eq!(frame["method"], "session/update", "{frame}");
     frame["params"]["update"].clone()
+}
+
+#[tokio::test]
+async fn acp_tool_ids_are_unique_when_a_resumed_provider_reuses_ids() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    let cwd = dir.path().join("project");
+    std::fs::create_dir(&home).unwrap();
+    std::fs::create_dir(&cwd).unwrap();
+    std::fs::write(cwd.join("notes.md"), "Reusable fixture.").unwrap();
+    let model = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", model.local_addr().unwrap());
+
+    let mut session = None;
+    let mut first_ids = None;
+    for _ in 0..2 {
+        let (child, mut input, mut output) = initialized_agent(&home, &endpoint).await;
+        if let Some(id) = &session {
+            send(
+                &mut input,
+                request(2, "session/resume", json!({"cwd": cwd, "sessionId": id})),
+            )
+            .await;
+        } else {
+            send(
+                &mut input,
+                request(2, "session/new", json!({"cwd": cwd, "mcpServers": []})),
+            )
+            .await;
+        }
+        let setup = response(&mut output, 2).await;
+        assert!(setup["result"].is_object(), "{setup}");
+        let id = session.get_or_insert_with(|| setup["result"]["sessionId"].clone());
+        send(
+            &mut input,
+            request(
+                3,
+                "session/prompt",
+                json!({
+                    "sessionId": id, "prompt": [{"type": "text", "text": "Use both tools."}]
+                }),
+            ),
+        )
+        .await;
+        let (socket, _) = model_request(&model).await;
+        sse(
+            socket,
+            &[
+                json!({"type": "response.output_item.added", "output_index": 0, "item": {
+                    "type": "web_search_call", "id": "same-search", "status": "in_progress"
+                }}),
+                json!({"type": "response.output_item.done", "output_index": 0, "item": {
+                    "type": "web_search_call", "id": "same-search", "status": "completed",
+                    "action": {"type": "search", "query": "Reusable fixture"}
+                }}),
+                json!({"type": "response.output_item.done", "output_index": 1, "item": {
+                    "type": "function_call", "name": "read_file", "call_id": "same-call",
+                    "arguments": r#"{"path":"notes.md"}"#
+                }}),
+            ],
+            true,
+        )
+        .await;
+        let (socket, _) = model_request(&model).await;
+        sse(
+            socket,
+            &[json!({"type": "response.output_text.delta", "delta": "Done."})],
+            true,
+        )
+        .await;
+        let mut ids = Vec::new();
+        for name in ["web_search", "read_file"] {
+            let start = session_update(&mut output).await;
+            assert_eq!(start["sessionUpdate"], "tool_call");
+            assert_eq!(start["name"], name);
+            let end = session_update(&mut output).await;
+            assert_eq!(end["sessionUpdate"], "tool_call_update");
+            assert_eq!(end["status"], "completed");
+            assert_eq!(start["toolCallId"], end["toolCallId"]);
+            ids.push(start["toolCallId"].clone());
+        }
+        complete_prompt(&mut output, "Done.").await;
+        finish(child, input).await;
+        if let Some(first) = &first_ids {
+            assert!(
+                ids.iter().zip(first).all(|(new, old)| new != old),
+                "tool ids before resume: {first:?}; after resume: {ids:?}"
+            );
+        } else {
+            first_ids = Some(ids);
+        }
+    }
 }
 
 #[tokio::test]
@@ -588,10 +690,11 @@ async fn acp_reports_missing_login_and_requires_workspace_trust() {
     let home = dir.path().join("home");
     std::fs::create_dir(&cwd).unwrap();
     std::fs::create_dir(&home).unwrap();
-    std::fs::write(cwd.join("AGENTS.md"), "Unreviewed workspace prompt.").unwrap();
+    let model = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", model.local_addr().unwrap());
 
     for with_key in [false, true] {
-        let mut command = agent(&home, "http://127.0.0.1:1");
+        let mut command = agent(&home, &endpoint);
         if with_key {
             command.env("SAKANA_API_KEY", "dummy");
         }
@@ -614,17 +717,37 @@ async fn acp_reports_missing_login_and_requires_workspace_trust() {
             request(2, "session/new", json!({"cwd": cwd, "mcpServers": []})),
         )
         .await;
-        let denied = receive(&mut output).await;
-        assert_eq!(denied["id"], 2);
-        let message = denied["error"]["message"].as_str().unwrap();
+        let setup = receive(&mut output).await;
+        assert_eq!(setup["id"], 2);
         if with_key {
+            let session = setup["result"]["sessionId"].as_str().unwrap();
+            let transcript = cwd.join(format!(".sakana/sessions/{session}.jsonl"));
+            std::fs::write(cwd.join("AGENTS.md"), "Unreviewed workspace prompt.").unwrap();
+            send(
+                &mut input,
+                request(
+                    3,
+                    "session/prompt",
+                    json!({
+                        "sessionId": session, "prompt": [{"type": "text", "text": "Check trust."}]
+                    }),
+                ),
+            )
+            .await;
+            let denied = tokio::select! {
+                result = response(&mut output, 3) => result,
+                _ = model.accept() => panic!("unreviewed repository prompt reached the model"),
+            };
+            let message = denied["error"]["message"].as_str().unwrap();
+            assert!(!transcript.exists());
             assert!(
                 message.contains("does not support form elicitation"),
                 "{message}"
             );
             assert!(message.contains("restart the ACP agent"), "{message}");
         } else {
-            assert_eq!(denied["error"]["code"], -32000);
+            assert_eq!(setup["error"]["code"], -32000);
+            let message = setup["error"]["message"].as_str().unwrap();
             assert!(message.contains("sakana login") && message.contains("SAKANA_API_KEY"));
         }
         assert!(!home.join("trusted_repos.json").exists());

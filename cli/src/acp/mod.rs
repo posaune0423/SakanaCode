@@ -494,15 +494,7 @@ fn prepare_session(
         supports_form,
         resuming,
     };
-    // Form-capable clients need a session id before they can show a trust
-    // question. Defer the checked conversation open until their first prompt.
-    if !supports_form {
-        let active = session.opener(settings, &id)?()
-            .map_err(|error| trust::open_error(error, &session.cwd))?;
-        let active = session.restore_queue(active)?;
-        *session.submitter.lock().unwrap() = Some(active.conversation.submitter());
-        *session.active.try_lock().unwrap() = Some(active);
-    }
+    // Check repository trust at the first prompt, once the session exists.
     Ok((id, session))
 }
 
@@ -606,7 +598,7 @@ fn check_resume(
         return Err(already_open());
     }
     let path = check_saved_session(store, cwd, id)?;
-    // An untrusted resume does not open a conversation yet. Check the same
+    // Resuming defers opening the conversation to its first prompt. Check the same
     // advisory lock as core so an already open transcript is still refused.
     let file = std::fs::OpenOptions::new()
         .read(true)
@@ -675,6 +667,7 @@ async fn drain_turn(
     let mut updates = mapping::TurnUpdates::new(&session.cwd);
     let restored_turn = restored.is_some();
     let mut continuation = None;
+    let mut tool_scope = None;
     let mut waiting = true;
     loop {
         let event = if waiting && restored_turn {
@@ -718,6 +711,9 @@ async fn drain_turn(
         if turn_id.as_ref() != Some(&event.id) {
             continue;
         }
+        // Submission ids restart when a conversation is reopened.
+        let scoped_turn =
+            tool_scope.get_or_insert_with(|| format!("{}/{}", active.root_agent_id, event.id));
         if event.msg.ends_turn() {
             send_updates(connection, session_id, updates.finish())?;
             let reason = if matches!(event.msg, EventMsg::TurnAborted)
@@ -730,13 +726,14 @@ async fn drain_turn(
             send_updates(
                 connection,
                 session_id,
-                updates.searches.finish(&event.id, reason),
+                updates.searches.finish(scoped_turn, reason),
             )?;
         }
         if matches!(event.msg, EventMsg::TurnComplete) {
             if let Some(next_turn_id) = continuation.take() {
                 // Keep this prompt active while core runs its announced next turn.
                 turn_id = Some(next_turn_id);
+                tool_scope = None;
                 waiting = true;
                 session.cancellation.lock().unwrap().wait_for_turn();
                 continue;
@@ -781,7 +778,7 @@ async fn drain_turn(
                     session_id,
                     updates
                         .searches
-                        .finish(&event.id, "Web search interrupted by a model retry."),
+                        .finish(scoped_turn, "Web search interrupted by a model retry."),
                 )?;
                 send_updates(connection, session_id, updates.retry(attempt, max_attempts))?;
             }
@@ -803,17 +800,17 @@ async fn drain_turn(
                 };
                 return Ok(Some(reason));
             }
-            msg => send_updates(connection, session_id, updates.map(&event.id, msg))?,
+            msg => send_updates(connection, session_id, updates.map(scoped_turn, msg))?,
         }
     }
     send_updates(connection, session_id, updates.finish())?;
-    if let Some(turn_id) = turn_id {
+    if let Some(scoped_turn) = tool_scope {
         send_updates(
             connection,
             session_id,
             updates
                 .searches
-                .finish(&turn_id, "Web search did not finish."),
+                .finish(&scoped_turn, "Web search did not finish."),
         )?;
     }
     Err(internal_error(

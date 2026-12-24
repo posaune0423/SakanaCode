@@ -81,7 +81,7 @@ pub(super) async fn open<T: Send + 'static>(
 }
 
 /// Explain why the checked conversation open failed.
-pub(super) fn open_error(error: OpenSessionError, cwd: &Path) -> Error {
+fn open_error(error: OpenSessionError, cwd: &Path) -> Error {
     match error {
         OpenSessionError::SessionInUse { .. } => session_in_use(),
         OpenSessionError::TrustRequired { .. } => internal_error(format!(

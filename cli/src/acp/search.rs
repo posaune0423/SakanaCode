@@ -1,5 +1,7 @@
 //! Map provider-managed web searches to ACP tool calls.
 
+use std::collections::HashSet;
+
 use agent_client_protocol::v1::schema as acp;
 use serde_json::Value;
 
@@ -8,6 +10,7 @@ use crate::web_search::{describe, Search, Searches};
 #[derive(Default)]
 pub(super) struct SearchUpdates {
     searches: Searches,
+    awaiting_details: HashSet<String>,
     attempt: usize,
 }
 
@@ -20,6 +23,16 @@ impl SearchUpdates {
         status: &str,
         action: Option<&Value>,
     ) -> Vec<acp::SessionUpdate> {
+        let terminal = matches!(status, "completed" | "failed");
+        if let Some(action) = action.filter(|_| terminal && self.awaiting_details.remove(item_id)) {
+            let details = acp::ToolCallUpdateFields::new()
+                .title(title(Some(action)))
+                .kind(kind(Some(action)))
+                .raw_input(action.clone());
+            return vec![acp::SessionUpdate::ToolCallUpdate(
+                acp::ToolCallUpdate::new(self.tool_id(turn_id, item_id), details),
+            )];
+        }
         let (first, done) = self.searches.on_event(item_id, status, action.cloned());
         let (started, ended) = (
             first.then(|| {
@@ -42,7 +55,10 @@ impl SearchUpdates {
         self.searches
             .on_text()
             .iter()
-            .map(|search| self.settle(turn_id, search, None))
+            .map(|search| {
+                self.awaiting_details.insert(search.item_id().to_owned());
+                self.settle(turn_id, search, None)
+            })
             .collect()
     }
 
@@ -54,6 +70,7 @@ impl SearchUpdates {
             .iter()
             .map(|search| self.settle(turn_id, search, Some(unfinished)))
             .collect();
+        self.awaiting_details.clear();
         self.attempt += 1;
         updates
     }
