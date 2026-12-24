@@ -892,7 +892,7 @@ fn every_arg(args: &str) -> String {
 
 /// The field that says what a call is about (command/path/pattern/…),
 /// the first of them a call carries as a string.
-fn lead_field(fields: &serde_json::Map<String, Value>) -> Option<(&'static str, &str)> {
+pub(crate) fn lead_field(fields: &serde_json::Map<String, Value>) -> Option<(&'static str, &str)> {
     [
         "command",
         "cmd",
@@ -908,7 +908,7 @@ fn lead_field(fields: &serde_json::Map<String, Value>) -> Option<(&'static str, 
 }
 
 /// Flatten whitespace and clip to `max` chars, appending `…` on overflow.
-fn one_line_clip(s: &str, max: usize) -> String {
+pub(crate) fn one_line_clip(s: &str, max: usize) -> String {
     toolcard::clip_text(&one_line(s), max)
 }
 

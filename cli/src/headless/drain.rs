@@ -334,27 +334,70 @@ async fn emit_terminal(out: &mut Stdout, opts: &Options, line: Value, note: &str
 /// (`@std/session-title`): directives for the host, not output for a script.
 /// Any other HTML comment is the model's own text and passes through.
 pub(crate) fn without_pragmas(text: &str) -> String {
+    filter_pragmas(text, true).0
+}
+
+/// Buffer the tail of a streamed message while it could become a pragma.
+#[derive(Default)]
+pub(crate) struct PragmaStream(String);
+
+impl PragmaStream {
+    /// Return the visible part of a new delta.
+    pub(crate) fn push(&mut self, delta: &str) -> String {
+        self.0.push_str(delta);
+        let (visible, pending) = filter_pragmas(&self.0, false);
+        let consumed = self.0.len() - pending.len();
+        self.0.drain(..consumed);
+        visible
+    }
+
+    /// Return any trailing text once the message cannot receive more deltas.
+    pub(crate) fn finish(&mut self) -> String {
+        std::mem::take(&mut self.0)
+    }
+}
+
+fn filter_pragmas(text: &str, complete: bool) -> (String, &str) {
+    const OPEN: &str = "<!--";
+    const CLOSE: &str = "-->";
+    const MARKER: &str = "pragma[";
+
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
-    while let Some(at) = rest.find("<!--") {
-        let Some(len) = rest[at + 4..].find("-->") else {
+    while let Some((before, comment)) = rest.split_once(OPEN) {
+        let Some((body, after)) = comment.split_once(CLOSE) else {
+            if !complete {
+                let body = comment.trim_start();
+                let visible = if MARKER.starts_with(body) || body.starts_with(MARKER) {
+                    before.trim_end()
+                } else {
+                    before
+                };
+                out.push_str(visible);
+                return (out, &rest[visible.len()..]);
+            }
             break;
         };
-        let end = at + 4 + len + 3;
-        // Modules trim the comment body before matching their marker.
-        if rest[at + 4..at + 4 + len]
-            .trim_start()
-            .starts_with("pragma[")
-        {
-            // The whitespace that set the pragma apart goes with it.
-            out.push_str(rest[..at].trim_end());
+        if body.trim_start().starts_with(MARKER) {
+            out.push_str(before.trim_end());
         } else {
-            out.push_str(&rest[..end]);
+            out.push_str(&rest[..rest.len() - after.len()]);
         }
-        rest = &rest[end..];
+        rest = after;
     }
-    out.push_str(rest);
-    out
+    if complete {
+        out.push_str(rest);
+        return (out, "");
+    }
+    // Trailing whitespace may belong to the next pragma, including when the
+    // opener itself is split across deltas.
+    let suffix = (1..OPEN.len())
+        .rev()
+        .find(|&len| rest.ends_with(&OPEN[..len]))
+        .unwrap_or_default();
+    let visible = rest[..rest.len() - suffix].trim_end();
+    out.push_str(visible);
+    (out, &rest[visible.len()..])
 }
 
 /// `text` with a paragraph break at each of `breaks` (ascending byte

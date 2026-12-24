@@ -24,7 +24,7 @@ mod drain;
 mod event_log;
 mod schema;
 
-pub(crate) use drain::without_pragmas;
+pub(crate) use drain::{without_pragmas, PragmaStream};
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;

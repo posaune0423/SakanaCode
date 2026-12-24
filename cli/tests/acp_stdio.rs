@@ -1,0 +1,428 @@
+use std::process::Stdio;
+use std::time::Duration;
+
+use serde_json::{json, Value};
+use std::path::Path;
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, Lines};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::process::{ChildStdin, ChildStdout, Command};
+use tokio::time::timeout;
+
+const DEADLINE: Duration = Duration::from_secs(30);
+
+#[tokio::test]
+async fn acp_over_stdio_checks_trust_streams_tools_and_cancels() {
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path().join("project");
+    let home = dir.path().join("home");
+    std::fs::create_dir(&cwd).unwrap();
+    std::fs::create_dir(&home).unwrap();
+    std::fs::write(cwd.join("AGENTS.md"), "Workspace prompt for ACP testing.").unwrap();
+    std::fs::write(cwd.join("notes.md"), "loopback fixture").unwrap();
+
+    let model = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut child = agent(&home, &format!("http://{}", model.local_addr().unwrap()))
+        .env("SAKANA_API_KEY", "dummy")
+        .spawn()
+        .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    let mut output = BufReader::new(child.stdout.take().unwrap()).lines();
+
+    send(
+        &mut input,
+        request(
+            1,
+            "initialize",
+            json!({
+                "protocolVersion": 1, "clientCapabilities": {"elicitation": {"form": {}}}
+            }),
+        ),
+    )
+    .await;
+    let initialized = receive(&mut output).await;
+    assert_eq!(initialized["result"]["protocolVersion"], 1, "{initialized}");
+
+    send(
+        &mut input,
+        request(
+            10,
+            "session/new",
+            json!({
+                "cwd": cwd, "mcpServers": [{"type":"http", "name":"remote-fixture",
+                    "url":"http://127.0.0.1:1", "headers":"private-malformed-header"}]
+            }),
+        ),
+    )
+    .await;
+    let malformed = receive(&mut output).await;
+    assert_eq!(malformed["id"], 10);
+    assert_eq!(malformed["error"]["code"], -32602);
+    assert!(!malformed.to_string().contains("private-malformed-header"));
+
+    let new_params = json!({"cwd": cwd, "mcpServers": [
+        {"name":"local-fixture", "command":"/never-run-this", "args":["private-argument"],
+         "env":[{"name":"TOKEN", "value":"private-environment-value"}]},
+        {"type":"http", "name":"remote-fixture", "url":"http://127.0.0.1:1/private-url",
+         "headers":[{"name":"Authorization", "value":"private-header-value"}]}
+    ]});
+    send(&mut input, request(2, "session/new", new_params)).await;
+    let opened = receive(&mut output).await;
+    assert_eq!(opened["id"], 2, "{opened}");
+    let session = opened["result"]["sessionId"].as_str().expect("session id");
+    let transcript = cwd.join(format!(".sakana/sessions/{session}.jsonl"));
+    assert!(!transcript.exists());
+    let prompt = |id, text| {
+        request(
+            id,
+            "session/prompt",
+            json!({
+                "sessionId": session, "prompt": [{"type": "text", "text": text}]
+            }),
+        )
+    };
+    let cancel = json!({
+        "jsonrpc": "2.0", "method": "session/cancel", "params": {"sessionId": session}
+    });
+
+    send(&mut input, prompt(3, "Decline trust")).await;
+    let ask = receive(&mut output).await;
+    assert_eq!(ask["method"], "elicitation/create", "{ask}");
+    assert_eq!(ask["params"]["sessionId"], session);
+    assert!(ask["params"].get("requestId").is_none());
+    send(
+        &mut input,
+        json!({"jsonrpc": "2.0", "id": ask["id"], "result": {"action": "decline"}}),
+    )
+    .await;
+    let refused = response(&mut output, 3).await;
+    assert!(refused["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("were not trusted"));
+    assert!(!home.join("trusted_repos.json").exists());
+    assert!(!transcript.exists());
+
+    send(&mut input, prompt(4, "Cancel trust")).await;
+    let ask = receive(&mut output).await;
+    assert_eq!(ask["method"], "elicitation/create");
+    assert_eq!(ask["params"]["sessionId"], session);
+    send(&mut input, cancel.clone()).await;
+    let cancelled = response(&mut output, 4).await;
+    assert_eq!(cancelled["result"]["stopReason"], "cancelled");
+    assert!(!home.join("trusted_repos.json").exists());
+    assert!(!transcript.exists());
+
+    send(&mut input, prompt(5, "Read notes")).await;
+    let ask = receive(&mut output).await;
+    assert_eq!(ask["method"], "elicitation/create");
+    std::fs::write(cwd.join("AGENTS.md"), "Updated workspace prompt.").unwrap();
+    send(&mut input, approval(&ask)).await;
+    let ask = receive(&mut output).await;
+    assert_eq!(ask["method"], "elicitation/create");
+    assert_eq!(ask["params"]["sessionId"], session);
+    assert!(!home.join("trusted_repos.json").exists());
+    send(&mut input, approval(&ask)).await;
+    let warning = receive(&mut output).await;
+    assert_eq!(warning["params"]["sessionId"], session);
+    assert_eq!(
+        warning["params"]["update"]["sessionUpdate"],
+        "agent_message_chunk"
+    );
+    let warning = warning["params"]["update"]["content"]["text"]
+        .as_str()
+        .unwrap();
+    assert!(warning.contains("local-fixture") && warning.contains("remote-fixture"));
+    assert!(warning.contains("does not support client MCP servers"));
+    assert!(!warning.contains("private-") && !warning.contains("never-run-this"));
+    let (first, body) = model_request(&model).await;
+    assert!(home.join("trusted_repos.json").is_file());
+    assert!(transcript.is_file());
+    assert!(body.contains("Updated workspace prompt."), "{body}");
+    assert!(!body.contains("local-fixture") && !body.contains("private-"));
+    sse(
+        first,
+        &[
+            json!({"type": "response.output_text.delta", "delta": "Reading."}),
+            json!({
+                "type": "response.output_item.done", "output_index": 0,
+                "item": {"type": "function_call", "call_id": "read-1", "name": "read_file",
+                         "arguments": r#"{"path":"notes.md"}"#}
+            }),
+        ],
+        true,
+    )
+    .await;
+    let (second, body) = model_request(&model).await;
+    assert!(body.contains("loopback fixture"), "{body}");
+    sse(
+        second,
+        &[json!({"type": "response.output_text.delta", "delta": "Read it."})],
+        true,
+    )
+    .await;
+    let mut text = String::new();
+    let mut call_id = None;
+    let mut tool_completed = false;
+    loop {
+        let message = receive(&mut output).await;
+        if message["id"] == 5 {
+            assert_eq!(message["result"]["stopReason"], "end_turn", "{message}");
+            break;
+        }
+        assert_eq!(message["method"], "session/update", "{message}");
+        assert_eq!(message["params"]["sessionId"], session);
+        let update = &message["params"]["update"];
+        match update["sessionUpdate"].as_str() {
+            Some("agent_message_chunk") => {
+                text.push_str(update["content"]["text"].as_str().unwrap())
+            }
+            Some("tool_call") => {
+                assert_eq!(update["name"], "read_file");
+                assert_eq!(update["title"], "read_file notes.md");
+                assert_eq!(update["kind"], "read");
+                assert_eq!(update["rawInput"]["path"], "notes.md");
+                assert_eq!(
+                    update["locations"][0]["path"],
+                    json!(cwd.canonicalize().unwrap().join("notes.md"))
+                );
+                call_id = Some(update["toolCallId"].clone());
+            }
+            Some("tool_call_update") => {
+                assert_eq!(Some(&update["toolCallId"]), call_id.as_ref());
+                assert_eq!(update["status"], "completed");
+                assert!(update["content"][0]["content"]["text"]
+                    .as_str()
+                    .unwrap()
+                    .contains("loopback fixture"));
+                tool_completed = true;
+            }
+            _ => panic!("unexpected update: {update}"),
+        }
+    }
+    assert_eq!(text, "Reading.Read it.");
+    assert!(tool_completed);
+
+    send(&mut input, prompt(6, "Wait")).await;
+    let (pending, _) = model_request(&model).await;
+    let _pending = sse(
+        pending,
+        &[json!({"type": "response.output_text.delta", "delta": "Waiting."})],
+        false,
+    )
+    .await;
+    let started = receive(&mut output).await;
+    assert_eq!(started["params"]["update"]["content"]["text"], "Waiting.");
+    send(&mut input, prompt(7, "Competing prompt")).await;
+    let busy = receive(&mut output).await;
+    assert_eq!(busy["id"], 7);
+    assert!(busy["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("prompt in progress"));
+    send(&mut input, cancel.clone()).await;
+    let cancelled = receive(&mut output).await;
+    assert_eq!(cancelled["id"], 6);
+    assert_eq!(
+        cancelled["result"]["stopReason"], "cancelled",
+        "{cancelled}"
+    );
+
+    input
+        .write_all(format!("{}\n{cancel}\n", prompt(9, "Cancel immediately")).as_bytes())
+        .await
+        .unwrap();
+    let cancelled = response(&mut output, 9).await;
+    assert_eq!(
+        cancelled["result"]["stopReason"], "cancelled",
+        "{cancelled}"
+    );
+
+    send(&mut input, prompt(8, "Wait again")).await;
+    let body = loop {
+        let (socket, body) = model_request(&model).await;
+        if body.contains("Wait again") {
+            break socket;
+        }
+        // Core may have started the cancelled request before seeing the stop.
+        assert!(body.contains("Cancel immediately"), "{body}");
+    };
+    let _disconnect = sse(
+        body,
+        &[json!({"type": "response.output_text.delta", "delta": "Still waiting."})],
+        false,
+    )
+    .await;
+    let running = receive(&mut output).await;
+    assert_eq!(
+        running["params"]["update"]["content"]["text"],
+        "Still waiting."
+    );
+    drop(input);
+    let status = timeout(DEADLINE, child.wait())
+        .await
+        .expect("agent exits on EOF")
+        .unwrap();
+    assert!(status.success(), "{status}");
+    assert!(output.next_line().await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn acp_reports_missing_login_and_requires_workspace_trust() {
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path().join("workspace");
+    let home = dir.path().join("home");
+    std::fs::create_dir(&cwd).unwrap();
+    std::fs::create_dir(&home).unwrap();
+    std::fs::write(cwd.join("AGENTS.md"), "Unreviewed workspace prompt.").unwrap();
+
+    for with_key in [false, true] {
+        let mut command = agent(&home, "http://127.0.0.1:1");
+        if with_key {
+            command.env("SAKANA_API_KEY", "dummy");
+        }
+        let mut child = command
+            .args(["--permission-mode", "workspace-write"])
+            .env("SAKANA_REASONING_EFFORT", "invalid-stage2-effort")
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut input = child.stdin.take().unwrap();
+        let mut output = BufReader::new(child.stdout.take().unwrap()).lines();
+        send(
+            &mut input,
+            request(1, "initialize", json!({"protocolVersion": 1})),
+        )
+        .await;
+        assert_eq!(receive(&mut output).await["id"], 1);
+        send(
+            &mut input,
+            request(2, "session/new", json!({"cwd": cwd, "mcpServers": []})),
+        )
+        .await;
+        let denied = receive(&mut output).await;
+        assert_eq!(denied["id"], 2);
+        let message = denied["error"]["message"].as_str().unwrap();
+        if with_key {
+            assert!(
+                message.contains("does not support form elicitation"),
+                "{message}"
+            );
+            assert!(message.contains("restart the ACP agent"), "{message}");
+        } else {
+            assert_eq!(denied["error"]["code"], -32000);
+            assert!(message.contains("sakana login") && message.contains("SAKANA_API_KEY"));
+        }
+        assert!(!home.join("trusted_repos.json").exists());
+        drop(input);
+        let result = timeout(DEADLINE, child.wait_with_output())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(result.status.success());
+        assert!(String::from_utf8_lossy(&result.stderr).contains("invalid-stage2-effort"));
+        assert!(output.next_line().await.unwrap().is_none());
+    }
+}
+
+fn agent(home: &Path, endpoint: &str) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_sakana"));
+    command
+        .args(["--no-web-search", "acp"])
+        .current_dir(home)
+        .env_clear()
+        .env("HOME", home)
+        .env("USERPROFILE", home)
+        .env("SAKANA_HOME", home)
+        .env("SAKANA_BASE_URL", endpoint)
+        .env("SAKANA_MAX_RETRIES", "0")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .kill_on_drop(true);
+    command
+}
+
+fn approval(ask: &Value) -> Value {
+    json!({"jsonrpc": "2.0", "id": ask["id"], "result": {"action": "accept", "content": {"trust": true}}})
+}
+
+fn request(id: u32, method: &str, params: Value) -> Value {
+    json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params})
+}
+
+async fn send(input: &mut ChildStdin, message: Value) {
+    input
+        .write_all(format!("{message}\n").as_bytes())
+        .await
+        .unwrap();
+}
+
+async fn receive(output: &mut Lines<BufReader<ChildStdout>>) -> Value {
+    let line = timeout(DEADLINE, output.next_line())
+        .await
+        .expect("ACP reply timed out")
+        .unwrap()
+        .expect("agent stdout closed");
+    let message: Value = serde_json::from_str(&line)
+        .unwrap_or_else(|error| panic!("invalid ACP frame {line:?}: {error}"));
+    assert_eq!(message["jsonrpc"], "2.0", "{message}");
+    message
+}
+
+async fn response(output: &mut Lines<BufReader<ChildStdout>>, id: u32) -> Value {
+    loop {
+        let message = receive(output).await;
+        if message["id"] == id {
+            return message;
+        }
+        assert_eq!(message["method"], "$/cancel_request", "{message}");
+    }
+}
+
+async fn model_request(listener: &TcpListener) -> (TcpStream, String) {
+    timeout(DEADLINE, async {
+        let (socket, _) = listener.accept().await.unwrap();
+        let mut request = BufReader::new(socket);
+        let mut headers = (&mut request).lines();
+        let start = headers.next_line().await.unwrap().unwrap();
+        assert!(start.starts_with("POST "), "{start}");
+        let mut body_len = 0;
+        while let Some(header) = headers.next_line().await.unwrap() {
+            if header.is_empty() {
+                break;
+            }
+            if let Some((name, length)) = header.split_once(':') {
+                if name.eq_ignore_ascii_case("content-length") {
+                    body_len = length.trim().parse().unwrap();
+                }
+            }
+        }
+        let mut body = vec![0; body_len];
+        request.read_exact(&mut body).await.unwrap();
+        (request.into_inner(), String::from_utf8(body).unwrap())
+    })
+    .await
+    .expect("mock model request timed out")
+}
+
+async fn sse(mut socket: TcpStream, events: &[Value], complete: bool) -> TcpStream {
+    socket
+        .write_all(
+            b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+        )
+        .await
+        .unwrap();
+    for event in events {
+        socket
+            .write_all(format!("data: {event}\n\n").as_bytes())
+            .await
+            .unwrap();
+    }
+    if complete {
+        socket
+            .write_all(b"data: {\"type\":\"response.completed\"}\n\n")
+            .await
+            .unwrap();
+        socket.shutdown().await.unwrap();
+    }
+    socket
+}

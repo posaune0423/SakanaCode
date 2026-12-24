@@ -129,6 +129,8 @@ pub enum Command {
         /// The prompt to run.
         prompt: Option<String>,
     },
+    /// Serve the Agent Client Protocol over standard input and output.
+    Acp,
     /// Reopen a past session of this workspace in the terminal UI.
     ///
     /// With no argument the session picker opens; `--last` takes the most

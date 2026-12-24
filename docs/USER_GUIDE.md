@@ -28,6 +28,7 @@ Sakana Code is an AI coding and knowledge agent available as a **macOS Desktop A
    - [JSON Event Streams & Output Files](#json-event-streams--output-files)
    - [CLI Flags Reference](#cli-flags-reference)
    - [Environment Variables & Storage Paths](#environment-variables--storage-paths)
+   - [Editor Integration (ACP)](#editor-integration-acp)
 4. [Configuration Reference (`config.toml`)](#4-configuration-reference-configtoml)
    - [Precedence Order](#precedence-order)
    - [Configuration Scopes & Paths](#configuration-scopes--paths)
@@ -291,6 +292,23 @@ All global flags can be used with interactive `sakana`, `sakana resume`, or head
 | `~/.sakana/cli-log.txt` | CLI diagnostic log (log records and panic backtraces) |
 
 For skills with the same name, project skills take priority over user skills; within each scope, `.agents/skills` takes priority over `.sakana/skills`.
+
+### Editor Integration (ACP)
+
+`sakana acp` lets an Agent Client Protocol (ACP) v1 client start Sakana Code over stdio and stream replies and tool activity. Use the CLI's saved login or set `SAKANA_API_KEY` in the client's environment. Configure the client to launch this command, using its own settings format. The following shows the command and argument values:
+
+```json
+{
+  "command": "sakana",
+  "args": ["acp", "--permission-mode", "workspace-write"]
+}
+```
+
+The standard `sakana` permission flags also apply to `acp`. The default is `workspace-write`. The working directory comes from the client's session request.
+
+If a workspace has unreviewed repository prompts, Sakana Code asks for approval when you send the first prompt. The decision is shared with the interactive CLI. If the client does not support trust forms, Sakana Code refuses to open the session. Open the workspace in the interactive CLI to review the prompts, then restart the ACP agent.
+
+Client MCP servers stay disconnected. Sakana Code lists their names once at the start of the first reply in a new session. Interactive mode changes, client-selected additional directories, and client system prompts are unavailable.
 
 ---
 
