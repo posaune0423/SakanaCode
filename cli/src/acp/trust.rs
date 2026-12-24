@@ -4,25 +4,30 @@ use std::path::Path;
 
 use agent_client_protocol::v1::schema as acp;
 use agent_client_protocol::v1::ConnectionTo;
-use agent_client_protocol::{Client, Error, ErrorCode, Result};
+use agent_client_protocol::{Client, Error, ErrorCode, RequestCancellation, Result};
 use sakanacode_core::session::{trust_signature, OpenSessionError};
 
-use super::internal_error;
+use super::{blocking, internal_error, Session};
 
 const TRUST_FIELD: &str = "trust";
 
 /// Open a checked conversation, eliciting explicit repository trust when required.
-pub(super) async fn open<T>(
-    open: impl Fn() -> std::result::Result<T, OpenSessionError>,
-    cwd: &Path,
+pub(super) async fn open<T: Send + 'static>(
+    open: impl Fn() -> std::result::Result<T, OpenSessionError> + Clone + Send + 'static,
+    session: &Session,
     session_id: &acp::SessionId,
+    cancellation: RequestCancellation,
     connection: &ConnectionTo<Client>,
-) -> Result<T> {
-    let mut pending = open();
+) -> Result<Option<T>> {
+    let cwd = &session.cwd;
+    let check = open.clone();
+    let mut pending = blocking(move || Ok(check())).await?;
     loop {
         let signature = match pending {
-            Ok(conversation) => return Ok(conversation),
-            Err(OpenSessionError::TrustRequired { signature, .. }) => signature,
+            Ok(conversation) => return Ok(Some(conversation)),
+            Err(OpenSessionError::TrustRequired { signature, .. }) if session.supports_form => {
+                signature
+            }
             Err(error) => return Err(open_error(error, cwd)),
         };
         let request = acp::CreateElicitationRequest::new(
@@ -39,12 +44,19 @@ pub(super) async fn open<T>(
                 cwd.display()
             ),
         );
-        let reply = connection.send_request(request).block_task().await.map_err(|_| {
-            internal_error(format!(
-                "Could not confirm repository trust in {}. Retry the prompt or review the instructions in the interactive CLI.",
-                cwd.display()
-            ))
-        })?;
+        let question = async {
+            connection.send_request(request).block_task().await.map_err(|_| {
+                internal_error(format!(
+                    "Could not confirm repository trust in {}. Retry the prompt or review the instructions in the interactive CLI.",
+                    cwd.display()
+                ))
+            })
+        };
+        let reply = tokio::select! {
+            biased;
+            _ = session.cancelled() => return Ok(None),
+            result = cancellation.run_until_cancelled(question) => result?,
+        };
         if !approved(reply.action) {
             return Err(internal_error(format!(
                 "Repository prompts in {} were not trusted",
@@ -53,12 +65,18 @@ pub(super) async fn open<T>(
         }
         // Check again before storing approval. A changed signature needs its
         // own answer, and an already trusted project can open immediately.
-        pending = open();
-        if matches!(&pending, Err(OpenSessionError::TrustRequired { signature: current, .. }) if *current == signature)
-        {
-            trust_signature(&signature).map_err(internal_error)?;
-            pending = open();
-        }
+        let check = open.clone();
+        pending = blocking(move || {
+            let pending = check();
+            if matches!(&pending, Err(OpenSessionError::TrustRequired { signature: current, .. }) if *current == signature)
+            {
+                trust_signature(&signature).map_err(internal_error)?;
+                Ok(check())
+            } else {
+                Ok(pending)
+            }
+        })
+        .await?;
     }
 }
 

@@ -10,17 +10,17 @@ use super::mapping::invalid_params;
 
 /// Parse a session request without echoing MCP credentials in errors or logs.
 #[derive(Clone)]
-pub(super) struct NewSession(pub acp::NewSessionRequest);
+pub(super) struct SetupRequest<T>(pub T);
 
-impl fmt::Debug for NewSession {
+impl<T> fmt::Debug for SetupRequest<T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("NewSession").finish_non_exhaustive()
+        f.debug_struct("SetupRequest").finish_non_exhaustive()
     }
 }
 
-impl JsonRpcMessage for NewSession {
+impl<T: JsonRpcMessage> JsonRpcMessage for SetupRequest<T> {
     fn matches_method(method: &str) -> bool {
-        acp::NewSessionRequest::matches_method(method)
+        T::matches_method(method)
     }
 
     fn method(&self) -> &str {
@@ -32,15 +32,15 @@ impl JsonRpcMessage for NewSession {
     }
 
     fn parse_message(method: &str, params: &Value) -> Result<Self> {
-        acp::NewSessionRequest::parse_message(method, params)
+        T::parse_message(method, params)
             .map(Self)
             // The SDK's deserialization error can contain the rejected value.
-            .map_err(|_| invalid_params("Invalid session/new parameters"))
+            .map_err(|_| invalid_params("Invalid session setup parameters"))
     }
 }
 
-impl JsonRpcRequest for NewSession {
-    type Response = acp::NewSessionResponse;
+impl<T: JsonRpcRequest> JsonRpcRequest for SetupRequest<T> {
+    type Response = T::Response;
 }
 
 /// List the server names the agent will leave disconnected for this session.

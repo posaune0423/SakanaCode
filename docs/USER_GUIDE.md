@@ -308,6 +308,8 @@ The standard `sakana` permission flags also apply to `acp`. The default is `work
 
 If a workspace has unreviewed repository prompts, Sakana Code asks for approval when you send the first prompt. The decision is shared with the interactive CLI. If the client does not support trust forms, Sakana Code refuses to open the session. Open the workspace in the interactive CLI to review the prompts, then restart the ACP agent.
 
+Clients can resume a saved session in the same workspace after restarting the agent. The agent restores the model context without replaying the transcript to the client.
+
 Client MCP servers stay disconnected. Sakana Code lists their names once at the start of the first reply in a new session. Interactive mode changes, client-selected additional directories, and client system prompts are unavailable.
 
 ---

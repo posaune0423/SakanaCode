@@ -4,7 +4,7 @@ mod mapping;
 mod mcp;
 mod trust;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -13,7 +13,7 @@ use agent_client_protocol::v1::schema as acp;
 use agent_client_protocol::v1::ConnectionTo;
 use agent_client_protocol::{Agent, Client, Error, ErrorCode, RequestCancellation, Result, Stdio};
 use sakanacode_core::client::LlmClient;
-use sakanacode_core::protocol::EventMsg;
+use sakanacode_core::protocol::{EventMsg, Op};
 use sakanacode_core::session::client::{Conversation, Submitter};
 use sakanacode_core::session::store::SessionStore;
 use sakanacode_core::session::OpenSessionError;
@@ -40,17 +40,26 @@ struct State {
 
 struct Session {
     active: Arc<AsyncMutex<Option<ActiveConversation>>>,
-    submitter: OnceLock<Submitter>,
+    submitter: Mutex<Option<Submitter>>,
     cwd: PathBuf,
     client: LlmClient,
     cancellation: Mutex<PromptCancellation>,
     cancelled: Notify,
     mcp_warning: Mutex<Option<String>>,
+    supports_form: bool,
+    resuming: bool,
 }
 
 struct ActiveConversation {
     conversation: Conversation,
     root_agent_id: String,
+    restored: VecDeque<RestoredInput>,
+}
+
+struct RestoredInput {
+    text: String,
+    try_steering: bool,
+    is_cmd: bool,
 }
 
 #[derive(Default)]
@@ -105,19 +114,21 @@ impl PromptCancellation {
 }
 
 impl Session {
-    fn update_cancellation(&self, update: impl FnOnce(&mut PromptCancellation) -> bool) {
+    fn update_cancellation(&self, update: impl FnOnce(&mut PromptCancellation) -> bool) -> bool {
         let mut cancellation = self.cancellation.lock().unwrap();
         // Serialize the interrupt with clearing this prompt for its successor.
         if update(&mut cancellation) {
             self.interrupt();
         }
-        if cancellation.requested() {
+        let requested = cancellation.requested();
+        if requested {
             self.cancelled.notify_one();
         }
+        requested
     }
 
     fn interrupt(&self) {
-        if let Some(submitter) = self.submitter.get() {
+        if let Some(submitter) = self.submitter.lock().unwrap().as_ref() {
             submitter.interrupt();
         }
     }
@@ -128,36 +139,72 @@ impl Session {
         }
     }
 
-    fn activate(&self, active: ActiveConversation) -> ActiveConversation {
-        let _ = self.submitter.set(active.conversation.submitter());
-        active
+    fn restore_queue(&self, mut active: ActiveConversation) -> Result<ActiveConversation> {
+        if self.resuming {
+            let records = transcript::read_records(active.conversation.transcript_path())
+                .map_err(internal_error)?;
+            if let Some(pending) = records.into_iter().rev().find_map(|record| match record {
+                transcript::Record::Queue { pending, .. } => Some(pending),
+                _ => None,
+            }) {
+                for input in pending {
+                    let payload = serde_json::to_value(&input).map_err(internal_error)?;
+                    active.restored.push_back(RestoredInput {
+                        text: input.text().to_owned(),
+                        try_steering: payload["try_steering"].as_bool().unwrap_or_default(),
+                        is_cmd: payload["is_cmd"].as_bool().unwrap_or_default(),
+                    });
+                }
+            }
+        }
+        Ok(active)
     }
 
-    fn opener<'a>(
-        &'a self,
-        settings: &'a Settings,
-        id: &'a acp::SessionId,
-    ) -> Result<impl Fn() -> std::result::Result<ActiveConversation, OpenSessionError> + 'a> {
+    fn opener(
+        &self,
+        settings: &Settings,
+        id: &acp::SessionId,
+    ) -> Result<
+        impl Fn() -> std::result::Result<ActiveConversation, OpenSessionError> + Clone + Send + 'static,
+    > {
+        if self.resuming {
+            check_saved_session(&settings.store, &self.cwd, id)?;
+        }
         let engine = spawn::resolve_engine(settings.engine.as_deref(), &self.cwd)
             .map_err(internal_error)?
             .builder;
+        let cwd = self.cwd.clone();
+        let client = self.client.clone();
+        let id = id.clone();
+        let mode = settings.mode;
+        let allow_network = settings.allow_network;
+        let store = Arc::clone(&settings.store);
         Ok(move || {
             let agent = spawn::agent_state(
-                self.client.clone(),
-                &self.cwd,
-                settings.mode,
-                settings.allow_network,
+                client.clone(),
+                &cwd,
+                mode,
+                allow_network,
                 engine.clone(),
-                Arc::clone(&settings.store),
+                Arc::clone(&store),
             );
             let root_agent_id = agent.agent_id().to_owned();
             let conversation = Conversation::resume(&id.0, agent)?;
             Ok(ActiveConversation {
                 conversation,
                 root_agent_id,
+                restored: VecDeque::new(),
             })
         })
     }
+}
+
+struct Setup {
+    cwd: PathBuf,
+    additional_directories: Vec<PathBuf>,
+    system_prompt: Option<acp::SystemPrompt>,
+    mcp_servers: Vec<acp::McpServer>,
+    session_id: Option<acp::SessionId>,
 }
 
 /// Serve ACP requests on stdio until the client disconnects.
@@ -189,6 +236,8 @@ pub(crate) async fn run(
     let initialize = Arc::clone(&state);
     let new = Arc::clone(&state);
     let new_settings = Arc::clone(&settings);
+    let resume = Arc::clone(&state);
+    let resume_settings = Arc::clone(&settings);
     let prompt = Arc::clone(&state);
     let cancel = Arc::clone(&state);
     let serving = Agent
@@ -207,22 +256,68 @@ pub(crate) async fn run(
                     ));
                 }
                 responder.respond(
-                    acp::InitializeResponse::new(ProtocolVersion::V1).agent_info(
-                        acp::Implementation::new("sakana", crate::update::VERSION)
-                            .title("Sakana Code"),
-                    ),
+                    acp::InitializeResponse::new(ProtocolVersion::V1)
+                        .agent_capabilities(
+                            acp::AgentCapabilities::new().session_capabilities(
+                                acp::SessionCapabilities::new()
+                                    .resume(acp::SessionResumeCapabilities::new()),
+                            ),
+                        )
+                        .agent_info(
+                            acp::Implementation::new("sakana", crate::update::VERSION)
+                                .title("Sakana Code"),
+                        ),
                 )
             },
             agent_client_protocol::on_receive_request!(),
         )
         .on_receive_request(
-            async move |mcp::NewSession(request), responder, connection| {
+            async move |mcp::SetupRequest(request): mcp::SetupRequest<acp::NewSessionRequest>,
+                        responder,
+                        connection| {
                 let state = Arc::clone(&new);
                 let settings = Arc::clone(&new_settings);
                 connection.spawn(async move {
-                    let result = open_session(state, settings, request)
-                        .await
-                        .map(acp::NewSessionResponse::new);
+                    let result = open_session(
+                        state,
+                        settings,
+                        Setup {
+                            cwd: request.cwd,
+                            additional_directories: request.additional_directories,
+                            system_prompt: request.system_prompt,
+                            mcp_servers: request.mcp_servers,
+                            session_id: None,
+                        },
+                    )
+                    .await
+                    .map(acp::NewSessionResponse::new);
+                    responder.respond_with_result(result)
+                })
+            },
+            agent_client_protocol::on_receive_request!(),
+        )
+        .on_receive_request(
+            async move |mcp::SetupRequest(request): mcp::SetupRequest<
+                acp::ResumeSessionRequest,
+            >,
+                        responder,
+                        connection| {
+                let state = Arc::clone(&resume);
+                let settings = Arc::clone(&resume_settings);
+                connection.spawn(async move {
+                    let result = open_session(
+                        state,
+                        settings,
+                        Setup {
+                            cwd: request.cwd,
+                            additional_directories: request.additional_directories,
+                            system_prompt: request.system_prompt,
+                            mcp_servers: request.mcp_servers,
+                            session_id: Some(request.session_id),
+                        },
+                    )
+                    .await
+                    .map(|_| acp::ResumeSessionResponse::new());
                     responder.respond_with_result(result)
                 })
             },
@@ -336,13 +431,11 @@ impl State {
 async fn open_session(
     state: Arc<State>,
     settings: Arc<Settings>,
-    request: acp::NewSessionRequest,
+    request: Setup,
 ) -> Result<acp::SessionId> {
     let worker_state = Arc::clone(&state);
     let (id, session) =
-        tokio::task::spawn_blocking(move || prepare_session(&worker_state, &settings, request))
-            .await
-            .map_err(internal_error)??;
+        blocking(move || prepare_session(&worker_state, &settings, request)).await?;
     let mut sessions = state.sessions.lock().unwrap();
     if sessions.contains_key(&id) {
         return Err(already_open());
@@ -354,7 +447,7 @@ async fn open_session(
 fn prepare_session(
     state: &State,
     settings: &Settings,
-    request: acp::NewSessionRequest,
+    request: Setup,
 ) -> Result<(acp::SessionId, Session)> {
     let supports_form = state.initialized()?;
     if !request.cwd.is_absolute() || !request.cwd.is_dir() {
@@ -373,7 +466,13 @@ fn prepare_session(
         ));
     }
     let cwd = request.cwd.canonicalize().map_err(internal_error)?;
-    let id = acp::SessionId::new(transcript::new_session_id());
+    let resuming = request.session_id.is_some();
+    let id = request
+        .session_id
+        .unwrap_or_else(|| acp::SessionId::new(transcript::new_session_id()));
+    if resuming {
+        check_resume(state, &settings.store, &cwd, &id)?;
+    }
     let client = settings
         .client
         .client()
@@ -381,44 +480,66 @@ fn prepare_session(
         .with_retry();
     let session = Session {
         active: Arc::new(AsyncMutex::new(None)),
-        submitter: OnceLock::new(),
+        submitter: Mutex::new(None),
         cwd,
         client,
         cancellation: Mutex::default(),
         cancelled: Notify::new(),
-        mcp_warning: Mutex::new(mcp::warning(&request.mcp_servers)),
+        mcp_warning: Mutex::new(if resuming {
+            None
+        } else {
+            mcp::warning(&request.mcp_servers)
+        }),
+        supports_form,
+        resuming,
     };
     // Form-capable clients need a session id before they can show a trust
     // question. Defer the checked conversation open until their first prompt.
     if !supports_form {
         let active = session.opener(settings, &id)?()
             .map_err(|error| trust::open_error(error, &session.cwd))?;
-        *session.active.try_lock().unwrap() = Some(session.activate(active));
+        let active = session.restore_queue(active)?;
+        *session.submitter.lock().unwrap() = Some(active.conversation.submitter());
+        *session.active.try_lock().unwrap() = Some(active);
     }
     Ok((id, session))
 }
 
+async fn open_prompt(
+    session: &Arc<Session>,
+    settings: &Arc<Settings>,
+    id: &acp::SessionId,
+    cancellation: RequestCancellation,
+    connection: &ConnectionTo<Client>,
+) -> Result<Option<ActiveConversation>> {
+    let prepare = Arc::clone(session);
+    let settings = Arc::clone(settings);
+    let prepare_id = id.clone();
+    let open = blocking(move || prepare.opener(&settings, &prepare_id)).await?;
+    let Some(checked) = trust::open(open, session, id, cancellation, connection).await? else {
+        return Ok(None);
+    };
+    let session = Arc::clone(session);
+    blocking(move || session.restore_queue(checked).map(Some)).await
+}
+
 async fn run_prompt(
-    session: &Session,
+    session: &Arc<Session>,
     active: &mut Option<ActiveConversation>,
-    settings: &Settings,
+    settings: &Arc<Settings>,
     id: acp::SessionId,
     text: String,
     cancellation: RequestCancellation,
     connection: &ConnectionTo<Client>,
 ) -> Result<acp::StopReason> {
-    let active = match active {
-        Some(active) => active,
-        pending @ None => {
-            let open = session.opener(settings, &id)?;
-            let checked = tokio::select! {
-                biased;
-                _ = session.cancelled() => return Ok(acp::StopReason::Cancelled),
-                result = cancellation.run_until_cancelled(trust::open(open, &session.cwd, &id, connection)) => result?,
-            };
-            pending.insert(session.activate(checked))
-        }
-    };
+    if active.is_none() {
+        let Some(checked) = open_prompt(session, settings, &id, cancellation, connection).await?
+        else {
+            return Ok(acp::StopReason::Cancelled);
+        };
+        *session.submitter.lock().unwrap() = Some(checked.conversation.submitter());
+        *active = Some(checked);
+    }
     if session.cancellation.lock().unwrap().requested() {
         return Ok(acp::StopReason::Cancelled);
     }
@@ -428,9 +549,73 @@ async fn run_prompt(
         ));
         connection.send_notification(acp::SessionNotification::new(id.clone(), update))?;
     }
-    // A cancel can arrive before core claims this submission.
-    let turn_id = active.conversation.submitter().user_input(text);
-    drain_turn(active, turn_id, &id, session, connection).await
+    if let Some(reason) =
+        prompt_active(active.as_mut().unwrap(), session, &id, text, connection).await?
+    {
+        return Ok(reason);
+    }
+    // A turn may still be scheduled by core after the cancellation won the
+    // wait. Stop the conversation before releasing the prompt guard. The next
+    // prompt reopens the transcript, including any saved work still queued.
+    let mut stopped = active.take().unwrap();
+    stopped.conversation.shutdown().await;
+    *session.submitter.lock().unwrap() = None;
+    Ok(acp::StopReason::Cancelled)
+}
+
+async fn prompt_active(
+    active: &mut ActiveConversation,
+    session: &Session,
+    id: &acp::SessionId,
+    text: String,
+    connection: &ConnectionTo<Client>,
+) -> Result<Option<acp::StopReason>> {
+    let submitter = active.conversation.submitter();
+    if !active.restored.is_empty() {
+        // Keep the new input out of core's queue until restored work settles.
+        submitter.submit(Op::RunQueue);
+    }
+    while let Some(message) = active.restored.pop_front() {
+        if drain_turn(active, None, Some(message), id, session, connection)
+            .await?
+            .is_none()
+        {
+            return Ok(None);
+        }
+        let mut cancellation = session.cancellation.lock().unwrap();
+        cancellation.wait_for_turn();
+        if cancellation.requested() {
+            return Ok(None);
+        }
+    }
+    if session.cancellation.lock().unwrap().requested() {
+        return Ok(Some(acp::StopReason::Cancelled));
+    }
+    let turn_id = submitter.user_input(text);
+    drain_turn(active, Some(turn_id), None, id, session, connection).await
+}
+
+fn check_resume(
+    state: &State,
+    store: &SessionStore,
+    cwd: &std::path::Path,
+    id: &acp::SessionId,
+) -> Result<()> {
+    if state.sessions.lock().unwrap().contains_key(id) {
+        return Err(already_open());
+    }
+    let path = check_saved_session(store, cwd, id)?;
+    // An untrusted resume does not open a conversation yet. Check the same
+    // advisory lock as core so an already open transcript is still refused.
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path)
+        .map_err(internal_error)?;
+    if matches!(file.try_lock(), Err(std::fs::TryLockError::WouldBlock)) {
+        return Err(trust::session_in_use());
+    }
+    Ok(())
 }
 
 fn already_open() -> Error {
@@ -440,16 +625,69 @@ fn already_open() -> Error {
     )
 }
 
+fn check_saved_session(
+    store: &SessionStore,
+    cwd: &std::path::Path,
+    id: &acp::SessionId,
+) -> Result<PathBuf> {
+    let missing = || {
+        Error::new(
+            ErrorCode::RESOURCE_NOT_FOUND,
+            "Unknown session in this workspace",
+        )
+    };
+    let raw = id.0.as_ref();
+    if raw.is_empty()
+        || !raw
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+    {
+        return Err(missing());
+    }
+    let path = transcript::session_file_path(cwd, raw);
+    // An id is a file stem, never a path or an alias into a different workspace.
+    if !path.is_file()
+        || path.canonicalize().ok().as_ref() != Some(&path)
+        || store
+            .get(raw)
+            .map_err(internal_error)?
+            .is_none_or(|row| row.project != cwd)
+    {
+        return Err(missing());
+    }
+    if transcript::summarize(&path).is_none_or(|summary| summary.damaged) {
+        return Err(internal_error(
+            "The saved session has a damaged transcript. Start a new session to continue.",
+        ));
+    }
+    Ok(path)
+}
+
 async fn drain_turn(
     active: &mut ActiveConversation,
-    mut turn_id: String,
+    mut turn_id: Option<String>,
+    mut restored: Option<RestoredInput>,
     session_id: &acp::SessionId,
     session: &Session,
     connection: &ConnectionTo<Client>,
-) -> Result<acp::StopReason> {
+) -> Result<Option<acp::StopReason>> {
     let mut updates = mapping::TurnUpdates::new(&session.cwd);
+    let restored_turn = restored.is_some();
     let mut continuation = None;
-    while let Some(event) = active.conversation.next_event().await {
+    let mut waiting = true;
+    loop {
+        let event = if waiting && restored_turn {
+            tokio::select! {
+                biased;
+                _ = session.cancelled() => return Ok(None),
+                event = active.conversation.next_event() => event,
+            }
+        } else {
+            // A submitted prompt must settle even if Stop arrived before it
+            // started. TurnStarted delivers that pending interrupt.
+            active.conversation.next_event().await
+        };
+        let Some(event) = event else { break };
         if event.sender_id != active.root_agent_id {
             continue;
         }
@@ -459,21 +697,24 @@ async fn drain_turn(
             ..
         } = &event.msg
         {
-            if *submission_id == turn_id {
+            if turn_id.as_ref() == Some(submission_id) {
                 send_updates(connection, session_id, updates.finish())?;
                 let reason = if *interrupted {
                     acp::StopReason::Cancelled
                 } else {
                     acp::StopReason::EndTurn
                 };
-                return Ok(reason);
+                return Ok(Some(reason));
             }
             if continuation.as_ref() == Some(submission_id) {
                 continuation = None;
             }
             continue;
         }
-        if event.id != turn_id {
+        if turn_id.is_none() && event.msg == EventMsg::TurnStarted {
+            turn_id = Some(event.id.clone());
+        }
+        if turn_id.as_ref() != Some(&event.id) {
             continue;
         }
         if event.msg.ends_turn() {
@@ -482,15 +723,39 @@ async fn drain_turn(
         if matches!(event.msg, EventMsg::TurnComplete) {
             if let Some(next_turn_id) = continuation.take() {
                 // Keep this prompt active while core runs its announced next turn.
-                turn_id = next_turn_id;
+                turn_id = Some(next_turn_id);
+                waiting = true;
                 session.cancellation.lock().unwrap().wait_for_turn();
                 continue;
             }
         }
         match event.msg {
             EventMsg::TurnStarted => {
-                // Interrupt now that the matching turn owns core's cancellation token.
-                session.update_cancellation(PromptCancellation::turn_started);
+                waiting = false;
+                if !session.update_cancellation(PromptCancellation::turn_started) {
+                    if let Some(message) = restored.take() {
+                        let steering = if message.is_cmd {
+                            0
+                        } else {
+                            active
+                                .restored
+                                .iter()
+                                .take_while(|input| input.try_steering && !input.is_cmd)
+                                .count()
+                        };
+                        for input in
+                            std::iter::once(message).chain(active.restored.drain(..steering))
+                        {
+                            connection.send_notification(acp::SessionNotification::new(
+                                session_id.clone(),
+                                mapping::thought_chunk(format!(
+                                    "Running a queued message: {}",
+                                    input.text
+                                )),
+                            ))?;
+                        }
+                    }
+                }
             }
             EventMsg::AutoContinuation { submission_id, .. } => continuation = Some(submission_id),
             EventMsg::StreamRetry {
@@ -504,10 +769,19 @@ async fn drain_turn(
                 let reason = match terminal {
                     EventMsg::TurnAborted => acp::StopReason::Cancelled,
                     EventMsg::TurnComplete => acp::StopReason::EndTurn,
-                    EventMsg::Error { message, .. } => return Err(internal_error(message)),
+                    EventMsg::Error { message, .. } if !restored_turn => {
+                        return Err(internal_error(message));
+                    }
+                    EventMsg::Error { .. } => {
+                        connection.send_notification(acp::SessionNotification::new(
+                            session_id.clone(),
+                            mapping::thought_chunk("A queued message failed.".to_owned()),
+                        ))?;
+                        acp::StopReason::EndTurn
+                    }
                     _ => unreachable!("ends_turn only matches the three terminal events"),
                 };
-                return Ok(reason);
+                return Ok(Some(reason));
             }
             msg => send_updates(connection, session_id, updates.map(&event.id, msg))?,
         }
@@ -527,6 +801,14 @@ fn send_updates(
         connection.send_notification(acp::SessionNotification::new(id.clone(), update))?;
     }
     Ok(())
+}
+
+async fn blocking<T: Send + 'static>(
+    work: impl FnOnce() -> Result<T> + Send + 'static,
+) -> Result<T> {
+    tokio::task::spawn_blocking(work)
+        .await
+        .map_err(internal_error)?
 }
 
 fn internal_error(error: impl std::fmt::Display) -> Error {

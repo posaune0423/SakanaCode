@@ -1,3 +1,4 @@
+use std::io::Write;
 use std::process::Stdio;
 use std::time::Duration;
 
@@ -5,7 +6,7 @@ use serde_json::{json, Value};
 use std::path::Path;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, Lines};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::process::{ChildStdin, ChildStdout, Command};
+use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::time::timeout;
 
 const DEADLINE: Duration = Duration::from_secs(30);
@@ -264,6 +265,206 @@ async fn acp_over_stdio_checks_trust_streams_tools_and_cancels() {
         .unwrap();
     assert!(status.success(), "{status}");
     assert!(output.next_line().await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn acp_resumes_saved_context_across_processes_without_replay() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    let cwd = dir.path().join("workspace");
+    let other = dir.path().join("other");
+    for folder in [&home, &cwd, &other] {
+        std::fs::create_dir(folder).unwrap();
+    }
+    std::fs::write(cwd.join("AGENTS.md"), "Review before creating.").unwrap();
+    let model = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", model.local_addr().unwrap());
+    let (first, mut input, mut output) = initialized_agent(&home, &endpoint).await;
+    send(
+        &mut input,
+        request(2, "session/new", json!({"cwd": cwd, "mcpServers": []})),
+    )
+    .await;
+    let opened = receive(&mut output).await;
+    let session = opened["result"]["sessionId"].as_str().unwrap();
+    let prompt = |text| {
+        request(
+            3,
+            "session/prompt",
+            json!({
+                "sessionId": session, "prompt": [{"type":"text", "text": text}]
+            }),
+        )
+    };
+    send(&mut input, prompt("Earlier user question")).await;
+    let ask = receive(&mut output).await;
+    assert_eq!(ask["method"], "elicitation/create");
+    assert_eq!(ask["params"]["sessionId"], session);
+    send(&mut input, approval(&ask)).await;
+    let (socket, body) = model_request(&model).await;
+    assert!(body.contains("Earlier user question"));
+    assert!(body.contains("Review before creating."));
+    sse(
+        socket,
+        &[json!({"type":"response.output_text.delta", "delta":"Earlier agent reply"})],
+        true,
+    )
+    .await;
+    complete_prompt(&mut output, "Earlier agent reply").await;
+
+    let relative_transcript = format!(".sakana/sessions/{session}.jsonl");
+    std::fs::create_dir_all(other.join(".sakana/sessions")).unwrap();
+    std::fs::copy(
+        cwd.join(&relative_transcript),
+        other.join(&relative_transcript),
+    )
+    .unwrap();
+    let (second, mut next_input, mut next_output) = initialized_agent(&home, &endpoint).await;
+    let resume = |id| {
+        request(
+            id,
+            "session/resume",
+            json!({
+                "cwd": cwd, "sessionId": session, "mcpServers": [{
+                    "name":"resume-fixture", "command":"/never-run-this", "args":[], "env":[]
+                }]
+            }),
+        )
+    };
+    for (id, workspace, session_id) in [(40, &cwd, "missing-session"), (41, &other, session)] {
+        send(
+            &mut next_input,
+            request(
+                id,
+                "session/resume",
+                json!({"cwd": workspace, "sessionId": session_id}),
+            ),
+        )
+        .await;
+        assert_eq!(receive(&mut next_output).await["error"]["code"], -32002);
+    }
+    send(&mut next_input, resume(42)).await;
+    let occupied = receive(&mut next_output).await;
+    assert!(occupied["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("another process"));
+    finish(first, input).await;
+    let queued = json!({
+        "type": "queue", "ts": 0, "pending": [
+            {"text": "Saved first", "try_steering": true},
+            {"text": "Saved steering", "try_steering": true}
+        ]
+    });
+    let mut transcript = std::fs::OpenOptions::new()
+        .append(true)
+        .open(cwd.join(&relative_transcript))
+        .unwrap();
+    writeln!(transcript, "{queued}").unwrap();
+    drop(transcript);
+
+    std::fs::write(cwd.join("AGENTS.md"), "New prompt needs review.").unwrap();
+    send(&mut next_input, resume(43)).await;
+    let resumed = receive(&mut next_output).await;
+    assert_eq!(resumed["id"], 43, "resume must not replay history");
+    assert!(resumed["result"].is_object(), "{resumed}");
+    send(&mut next_input, resume(44)).await;
+    let occupied = receive(&mut next_output).await;
+    assert!(occupied["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("this ACP process"));
+
+    send(&mut next_input, prompt("Next user question")).await;
+    let ask = receive(&mut next_output).await;
+    assert_eq!(ask["method"], "elicitation/create");
+    assert_eq!(ask["params"]["sessionId"], session);
+    send(&mut next_input, approval(&ask)).await;
+    let (socket, restored) = model_request(&model).await;
+    assert!(restored.contains("Saved first") && restored.contains("Saved steering"));
+    assert!(!restored.contains("Next user question"));
+    sse(
+        socket,
+        &[json!({"type":"response.output_text.delta", "delta":"Restored work"})],
+        true,
+    )
+    .await;
+    for text in [
+        "Running a queued message: Saved first",
+        "Running a queued message: Saved steering",
+        "Restored work",
+    ] {
+        let update = receive(&mut next_output).await;
+        assert_eq!(update["params"]["update"]["content"]["text"], text);
+    }
+    let (socket, body) = model_request(&model).await;
+    let body: Value = serde_json::from_str(&body).unwrap();
+    let input_items = body["input"].as_array().unwrap();
+    assert!(input_items
+        .iter()
+        .any(|item| item["role"] == "user" && item["content"] == "Earlier user question"));
+    assert!(input_items
+        .iter()
+        .any(|item| item["role"] == "assistant" && item["content"] == "Earlier agent reply"));
+    assert!(input_items
+        .iter()
+        .any(|item| item["role"] == "user" && item["content"] == "Next user question"));
+    sse(
+        socket,
+        &[json!({"type":"response.output_text.delta", "delta":"Continued"})],
+        true,
+    )
+    .await;
+    complete_prompt(&mut next_output, "Continued").await;
+    finish(second, next_input).await;
+}
+
+async fn initialized_agent(
+    home: &Path,
+    endpoint: &str,
+) -> (Child, ChildStdin, Lines<BufReader<ChildStdout>>) {
+    let mut child = agent(home, endpoint)
+        .env("SAKANA_API_KEY", "dummy")
+        .spawn()
+        .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    let mut output = BufReader::new(child.stdout.take().unwrap()).lines();
+    send(
+        &mut input,
+        request(
+            1,
+            "initialize",
+            json!({
+                "protocolVersion": 1, "clientCapabilities": {"elicitation":{"form":{}}}
+            }),
+        ),
+    )
+    .await;
+    let initialized = receive(&mut output).await;
+    let caps = &initialized["result"]["agentCapabilities"];
+    assert!(
+        caps["sessionCapabilities"]["resume"].is_object(),
+        "{initialized}"
+    );
+    assert_eq!(caps["loadSession"], false);
+    (child, input, output)
+}
+
+async fn complete_prompt(output: &mut Lines<BufReader<ChildStdout>>, text: &str) {
+    let chunk = receive(output).await;
+    assert_eq!(chunk["params"]["update"]["content"]["text"], text);
+    let done = receive(output).await;
+    assert_eq!(done["id"], 3);
+    assert_eq!(done["result"]["stopReason"], "end_turn");
+}
+
+async fn finish(mut child: Child, input: ChildStdin) {
+    drop(input);
+    assert!(timeout(DEADLINE, child.wait())
+        .await
+        .unwrap()
+        .unwrap()
+        .success());
 }
 
 #[tokio::test]
