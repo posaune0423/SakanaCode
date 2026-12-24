@@ -15,6 +15,13 @@ pub struct Search {
     pub failed: bool,
 }
 
+impl Search {
+    /// Identify the provider item associated with this search.
+    pub fn item_id(&self) -> &str {
+        &self.item_id
+    }
+}
+
 /// The web searches of a turn, keyed by the provider's item id.
 ///
 /// One search reports several times: its item is added, bare statuses

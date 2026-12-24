@@ -10,6 +10,8 @@ use sakanacode_core::protocol::EventMsg;
 use crate::headless::{without_pragmas, PragmaStream};
 use crate::tui::{lead_field, one_line_clip};
 
+use super::search::SearchUpdates;
+
 /// Report an invalid ACP parameter with its user-facing explanation.
 pub(super) fn invalid_params(message: &str) -> Error {
     Error::new(ErrorCode::INVALID_PARAMS, message)
@@ -43,6 +45,7 @@ pub(super) struct TurnUpdates<'a> {
     answer: PragmaStream,
     thought: Option<(String, u32, PragmaStream)>,
     edits: HashMap<String, acp::Diff>,
+    pub(super) searches: SearchUpdates,
 }
 
 impl<'a> TurnUpdates<'a> {
@@ -54,6 +57,7 @@ impl<'a> TurnUpdates<'a> {
             answer: PragmaStream::default(),
             thought: None,
             edits: HashMap::new(),
+            searches: SearchUpdates::default(),
         }
     }
 
@@ -114,6 +118,20 @@ impl<'a> TurnUpdates<'a> {
                 [self.finish_thought(), None]
             }
             _ => [None, None],
+        };
+        let searches = match &event {
+            EventMsg::AgentMessageDelta { .. }
+            | EventMsg::AgentMessage { .. }
+            | EventMsg::ToolCallBegin { .. } => self.searches.on_text(turn_id),
+            EventMsg::WebSearchCall {
+                item_id,
+                status,
+                action,
+                ..
+            } => self
+                .searches
+                .on_event(turn_id, item_id, status, action.as_ref()),
+            _ => Vec::new(),
         };
         let update = match event {
             EventMsg::AgentMessageDelta { delta } => {
@@ -211,7 +229,7 @@ impl<'a> TurnUpdates<'a> {
             }
             _ => None,
         };
-        earlier.into_iter().flatten().chain(update)
+        earlier.into_iter().flatten().chain(searches).chain(update)
     }
 }
 
@@ -383,6 +401,38 @@ mod tests {
         assert_eq!(at_boundary[0]["sessionUpdate"], "agent_thought_chunk");
         assert_eq!(at_boundary[0]["content"]["text"], " <");
         assert_eq!(at_boundary.len(), 1);
+    }
+
+    #[test]
+    fn search_uses_provider_statuses_and_waits_for_details_or_following_text() {
+        let mut updates = TurnUpdates::new(Path::new("/project"));
+        let search = |status: &str, action| EventMsg::WebSearchCall {
+            item_id: "web-item".into(),
+            output_index: 0,
+            status: status.into(),
+            action,
+        };
+        let mut send = |event| {
+            updates
+                .map("turn", event)
+                .map(|update| serde_json::to_value(update).unwrap())
+                .collect::<Vec<_>>()
+        };
+        let started = send(search(
+            "in_progress",
+            Some(serde_json::json!({
+                "type": "open_page", "url": "https://example.test"
+            })),
+        ));
+        assert_eq!(started[0]["title"], "Open page https://example.test");
+        assert_eq!(started[0]["kind"], "fetch");
+        assert_eq!(started[0]["status"], "in_progress");
+        assert!(send(search("failed", None)).is_empty());
+        let with_text = send(delta("Following text"));
+        assert_eq!(with_text[0]["toolCallId"], started[0]["toolCallId"]);
+        assert_eq!(with_text[0]["status"], "failed");
+        assert_eq!(with_text[1]["content"]["text"], "Following text");
+        assert!(send(search("failed", None)).is_empty());
     }
 
     #[test]

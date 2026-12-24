@@ -2,6 +2,7 @@
 
 mod mapping;
 mod mcp;
+mod search;
 mod trust;
 
 use std::collections::{HashMap, VecDeque};
@@ -719,6 +720,18 @@ async fn drain_turn(
         }
         if event.msg.ends_turn() {
             send_updates(connection, session_id, updates.finish())?;
+            let reason = if matches!(event.msg, EventMsg::TurnAborted)
+                || session.cancellation.lock().unwrap().requested()
+            {
+                "Web search cancelled."
+            } else {
+                "Web search did not finish."
+            };
+            send_updates(
+                connection,
+                session_id,
+                updates.searches.finish(&event.id, reason),
+            )?;
         }
         if matches!(event.msg, EventMsg::TurnComplete) {
             if let Some(next_turn_id) = continuation.take() {
@@ -763,6 +776,13 @@ async fn drain_turn(
                 max_attempts,
                 ..
             } => {
+                send_updates(
+                    connection,
+                    session_id,
+                    updates
+                        .searches
+                        .finish(&event.id, "Web search interrupted by a model retry."),
+                )?;
                 send_updates(connection, session_id, updates.retry(attempt, max_attempts))?;
             }
             terminal if terminal.ends_turn() => {
@@ -787,6 +807,15 @@ async fn drain_turn(
         }
     }
     send_updates(connection, session_id, updates.finish())?;
+    if let Some(turn_id) = turn_id {
+        send_updates(
+            connection,
+            session_id,
+            updates
+                .searches
+                .finish(&turn_id, "Web search did not finish."),
+        )?;
+    }
     Err(internal_error(
         "The conversation closed before the prompt finished",
     ))

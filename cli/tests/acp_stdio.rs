@@ -268,6 +268,120 @@ async fn acp_over_stdio_checks_trust_streams_tools_and_cancels() {
 }
 
 #[tokio::test]
+async fn acp_streams_searches_between_text_and_closes_an_open_search_on_cancel() {
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path().join("project");
+    let home = dir.path().join("home");
+    std::fs::create_dir(&cwd).unwrap();
+    std::fs::create_dir(&home).unwrap();
+    let model = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", model.local_addr().unwrap());
+    let mut child = agent_command(&home, &endpoint)
+        .arg("acp")
+        .env("SAKANA_API_KEY", "dummy")
+        .spawn()
+        .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    let mut output = BufReader::new(child.stdout.take().unwrap()).lines();
+    send(
+        &mut input,
+        request(1, "initialize", json!({"protocolVersion": 1})),
+    )
+    .await;
+    assert_eq!(
+        response(&mut output, 1).await["result"]["protocolVersion"],
+        1
+    );
+    send(
+        &mut input,
+        request(2, "session/new", json!({"cwd": cwd, "mcpServers": []})),
+    )
+    .await;
+    let opened = response(&mut output, 2).await;
+    let session = &opened["result"]["sessionId"];
+    let prompt = |id| {
+        request(
+            id,
+            "session/prompt",
+            json!({
+                "sessionId": session, "prompt": [{"type": "text", "text": "Search."}]
+            }),
+        )
+    };
+    let before = json!({"type": "response.output_text.delta", "delta": "Looking."});
+    let start = json!({"type": "response.output_item.added", "output_index": 1, "item": {
+        "type": "web_search_call", "id": "fixture", "status": "in_progress"
+    }});
+    let completed = json!({"type": "response.web_search_call.completed", "output_index": 1, "item_id": "fixture"});
+    let details = json!({"type": "response.output_item.done", "output_index": 1, "item": {
+        "type": "web_search_call", "id": "fixture", "status": "completed",
+        "action": {"type": "search", "query": "loopback fixture"}
+    }});
+    let answer = "Found it. \u{e200}cite\u{e202}turn1search0\u{e201}";
+    let after = json!({"type": "response.output_text.delta", "delta": answer});
+
+    send(&mut input, prompt(3)).await;
+    let (socket, body) = model_request(&model).await;
+    assert!(body.contains("web_search"), "{body}");
+    sse(
+        socket,
+        &[before, start.clone(), completed, details, after],
+        true,
+    )
+    .await;
+    assert_eq!(
+        session_update(&mut output).await["content"]["text"],
+        "Looking."
+    );
+    let opened = session_update(&mut output).await;
+    assert_eq!(opened["sessionUpdate"], "tool_call");
+    assert_eq!(opened["kind"], "search");
+    assert_eq!(opened["status"], "in_progress");
+    let ended = session_update(&mut output).await;
+    assert_eq!(ended["sessionUpdate"], "tool_call_update");
+    assert_eq!(ended["toolCallId"], opened["toolCallId"]);
+    assert_eq!(ended["title"], "Web search loopback fixture");
+    assert_eq!(ended["status"], "completed");
+    assert_eq!(session_update(&mut output).await["content"]["text"], answer);
+    assert_eq!(
+        response(&mut output, 3).await["result"]["stopReason"],
+        "end_turn"
+    );
+
+    send(&mut input, prompt(4)).await;
+    let (socket, _) = model_request(&model).await;
+    let _stream = sse(socket, &[start], false).await;
+    let opened_again = session_update(&mut output).await;
+    assert_eq!(opened_again["status"], "in_progress");
+    assert_ne!(opened_again["toolCallId"], opened["toolCallId"]);
+    send(
+        &mut input,
+        json!({
+            "jsonrpc": "2.0", "method": "session/cancel", "params": {"sessionId": session}
+        }),
+    )
+    .await;
+    let stopped = session_update(&mut output).await;
+    assert_eq!(stopped["toolCallId"], opened_again["toolCallId"]);
+    assert_eq!(stopped["status"], "failed");
+    assert_eq!(
+        stopped["content"][0]["content"]["text"],
+        "Web search cancelled."
+    );
+    assert_eq!(
+        response(&mut output, 4).await["result"]["stopReason"],
+        "cancelled"
+    );
+    finish(child, input).await;
+}
+
+async fn session_update(output: &mut Lines<BufReader<ChildStdout>>) -> Value {
+    let frame = receive(output).await;
+    assert_eq!(frame["method"], "session/update", "{frame}");
+    frame["params"]["update"].clone()
+}
+
+#[tokio::test]
 async fn acp_resumes_saved_context_across_processes_without_replay() {
     let dir = tempfile::tempdir().unwrap();
     let home = dir.path().join("home");
@@ -526,9 +640,14 @@ async fn acp_reports_missing_login_and_requires_workspace_trust() {
 }
 
 fn agent(home: &Path, endpoint: &str) -> Command {
+    let mut command = agent_command(home, endpoint);
+    command.args(["--no-web-search", "acp"]);
+    command
+}
+
+fn agent_command(home: &Path, endpoint: &str) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_sakana"));
     command
-        .args(["--no-web-search", "acp"])
         .current_dir(home)
         .env_clear()
         .env("HOME", home)
