@@ -3,12 +3,13 @@ name: Contributor badge
 # A badge is awarded only when a contributor's first pull request is merged.
 # Issues and unmerged pull requests earn nothing, so it cannot be farmed.
 #
-# Uses pull_request_target so the job has permission to comment on fork pull
-# requests. Safe only because the checkout is pinned to main and nothing from
-# the pull request head is checked out or executed.
+# Runs on push to main rather than pull_request_target: public repositories
+# restrict pull_request_target by default, and push to main already runs with
+# the base repository token, so fork PRs can be commented on safely without
+# ever checking out or executing pull request head code.
 on:
-  pull_request_target:
-    types: [closed]
+  push:
+    branches: [main]
 
 permissions:
   contents: read
@@ -20,9 +21,6 @@ concurrency:
 
 jobs:
   award:
-    if: >-
-      github.event.pull_request.merged == true &&
-      !contains(github.event.pull_request.labels.*.name, 'no-badge')
     runs-on: ubuntu-latest
     steps:
       - name: Check out main
@@ -34,12 +32,34 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          PR_NUMBER: ${{ github.event.pull_request.number }}
-          PR_AUTHOR: ${{ github.event.pull_request.user.login }}
-          PR_AUTHOR_TYPE: ${{ github.event.pull_request.user.type }}
-          PR_URL: ${{ github.event.pull_request.html_url }}
+          GITHUB_SHA: ${{ github.sha }}
         run: |
           set -euo pipefail
+
+          # Resolve the merged PR for this commit (if any).
+          gh api "repos/${GITHUB_REPOSITORY}/commits/${GITHUB_SHA}/pulls" > "${RUNNER_TEMP}/pulls.json"
+          count="$(jq 'length' "${RUNNER_TEMP}/pulls.json")"
+          if [ "$count" -ne 1 ]; then
+            echo "No single merged PR associated with ${GITHUB_SHA}, skipping"
+            exit 0
+          fi
+
+          pr_number="$(jq -r '.[0].number' "${RUNNER_TEMP}/pulls.json")"
+          merged_at="$(jq -r '.[0].merged_at // empty' "${RUNNER_TEMP}/pulls.json")"
+          if [ -z "$merged_at" ]; then
+            echo "PR #${pr_number} is not merged, skipping"
+            exit 0
+          fi
+          if jq -e '.[0].labels[]?.name == "no-badge"' "${RUNNER_TEMP}/pulls.json" > /dev/null; then
+            echo "PR #${pr_number} has the no-badge label, skipping"
+            exit 0
+          fi
+
+          export PR_NUMBER="$pr_number"
+          export PR_AUTHOR="$(jq -r '.[0].user.login' "${RUNNER_TEMP}/pulls.json")"
+          export PR_AUTHOR_TYPE="$(jq -r '.[0].user.type' "${RUNNER_TEMP}/pulls.json")"
+          export PR_URL="$(jq -r '.[0].html_url' "${RUNNER_TEMP}/pulls.json")"
+
           body="${RUNNER_TEMP}/badge-comment.md"
           python3 .github/scripts/contributor_badge.py > "$body"
           if [ -s "$body" ]; then
