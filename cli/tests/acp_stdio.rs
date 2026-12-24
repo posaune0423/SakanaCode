@@ -762,6 +762,112 @@ async fn acp_reports_missing_login_and_requires_workspace_trust() {
     }
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn acp_rechecks_trust_after_cancelling_the_first_open() {
+    use sha2::{Digest, Sha256};
+    use tokio::net::unix::pipe;
+
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path().join("project");
+    let home = dir.path().join("home");
+    let skill = cwd.join(".agents/skills/fixture");
+    std::fs::create_dir_all(&skill).unwrap();
+    std::fs::create_dir(&home).unwrap();
+    let skill_text = "---\nname: fixture\ndescription: The trusted fixture.\n---\n";
+    std::fs::write(skill.join("SKILL.md"), skill_text).unwrap();
+    let signature = format!(
+        "{}\t{:x}",
+        cwd.canonicalize().unwrap().display(),
+        Sha256::digest(skill_text)
+    );
+    let trusted = serde_json::to_vec(&[signature]).unwrap();
+    let trust_store = home.join("trusted_repos.json");
+    assert!(Command::new("mkfifo")
+        .arg(&trust_store)
+        .status()
+        .await
+        .unwrap()
+        .success());
+
+    let model = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (child, mut input, mut output) =
+        initialized_agent(&home, &format!("http://{}", model.local_addr().unwrap())).await;
+    send(
+        &mut input,
+        request(2, "session/new", json!({"cwd": cwd, "mcpServers": []})),
+    )
+    .await;
+    let opened = response(&mut output, 2).await;
+    let session = opened["result"]["sessionId"].as_str().unwrap();
+    let prompt = |id| {
+        request(
+            id,
+            "session/prompt",
+            json!({"sessionId": session, "prompt": [{"type": "text", "text": "Check trust."}]}),
+        )
+    };
+    send(&mut input, prompt(3)).await;
+    // The reader is inside the first checked open. Hold it there until the
+    // client sends Stop, then let the open succeed with the trusted skill.
+    let mut writer = timeout(DEADLINE, async {
+        loop {
+            match pipe::OpenOptions::new().open_sender(&trust_store) {
+                Ok(writer) => break writer,
+                Err(error) if error.raw_os_error() == Some(libc::ENXIO) => {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                Err(error) => panic!("cannot open trust fixture: {error}"),
+            }
+        }
+    })
+    .await
+    .expect("checked open did not read the trust store");
+    send(
+        &mut input,
+        json!({"jsonrpc": "2.0", "method": "session/cancel", "params": {"sessionId": session}}),
+    )
+    .await;
+    send(&mut input, prompt(4)).await;
+    let busy = response(&mut output, 4).await;
+    assert!(busy["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("already has a prompt"));
+    std::fs::remove_file(&trust_store).unwrap();
+    std::fs::write(&trust_store, &trusted).unwrap();
+    writer.write_all(&trusted).await.unwrap();
+    drop(writer);
+    let stopped = response(&mut output, 3).await;
+    assert_eq!(stopped["result"]["stopReason"], "cancelled", "{stopped}");
+    assert!(cwd
+        .join(format!(".sakana/sessions/{session}.jsonl"))
+        .is_file());
+
+    std::fs::write(cwd.join("AGENTS.md"), "Unreviewed workspace prompt.").unwrap();
+    send(&mut input, prompt(5)).await;
+    let ask = tokio::select! {
+        message = receive(&mut output) => message,
+        _ = model.accept() => panic!("unreviewed repository prompt reached the model"),
+    };
+    assert_eq!(ask["method"], "elicitation/create", "{ask}");
+    assert_eq!(ask["params"]["sessionId"], session);
+    send(
+        &mut input,
+        json!({"jsonrpc": "2.0", "id": ask["id"], "result": {"action": "decline"}}),
+    )
+    .await;
+    let refused = response(&mut output, 5).await;
+    assert!(refused["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("were not trusted"));
+    finish(child, input).await;
+    assert!(timeout(Duration::from_millis(75), model.accept())
+        .await
+        .is_err());
+}
+
 fn agent(home: &Path, endpoint: &str) -> Command {
     let mut command = agent_command(home, endpoint);
     command.args(["--no-web-search", "acp"]);

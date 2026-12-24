@@ -525,7 +525,8 @@ async fn run_prompt(
     cancellation: RequestCancellation,
     connection: &ConnectionTo<Client>,
 ) -> Result<acp::StopReason> {
-    if active.is_none() {
+    let opened_here = active.is_none();
+    if opened_here {
         let Some(checked) = open_prompt(session, settings, &id, cancellation, connection).await?
         else {
             return Ok(acp::StopReason::Cancelled);
@@ -533,23 +534,22 @@ async fn run_prompt(
         *session.submitter.lock().unwrap() = Some(checked.conversation.submitter());
         *active = Some(checked);
     }
-    if session.cancellation.lock().unwrap().requested() {
-        return Ok(acp::StopReason::Cancelled);
-    }
-    if let Some(warning) = session.mcp_warning.lock().unwrap().take() {
-        let update = acp::SessionUpdate::AgentMessageChunk(acp::ContentChunk::new(
-            acp::ContentBlock::Text(acp::TextContent::new(warning)),
-        ));
-        connection.send_notification(acp::SessionNotification::new(id.clone(), update))?;
-    }
-    if let Some(reason) =
-        prompt_active(active.as_mut().unwrap(), session, &id, text, connection).await?
+    if let Some(reason) = prompt_active(
+        active.as_mut().unwrap(),
+        session,
+        &id,
+        text,
+        opened_here,
+        connection,
+    )
+    .await?
     {
         return Ok(reason);
     }
-    // A turn may still be scheduled by core after the cancellation won the
-    // wait. Stop the conversation before releasing the prompt guard. The next
-    // prompt reopens the transcript, including any saved work still queued.
+    // The next prompt must check trust again if this open never submitted any
+    // work. A cancelled wait for restored work can also leave core with turns
+    // scheduled. Stop before releasing the guard, then reopen any saved queue
+    // with the next prompt.
     let mut stopped = active.take().unwrap();
     stopped.conversation.shutdown().await;
     *session.submitter.lock().unwrap() = None;
@@ -561,12 +561,28 @@ async fn prompt_active(
     session: &Session,
     id: &acp::SessionId,
     text: String,
+    opened_here: bool,
     connection: &ConnectionTo<Client>,
 ) -> Result<Option<acp::StopReason>> {
     let submitter = active.conversation.submitter();
-    if !active.restored.is_empty() {
-        // Keep the new input out of core's queue until restored work settles.
-        submitter.submit(Op::RunQueue);
+    let has_restored_inputs = !active.restored.is_empty();
+    {
+        // Serialize cancellation with the first submission. An unused new
+        // conversation needs to be closed before the next prompt can open it.
+        let cancellation = session.cancellation.lock().unwrap();
+        if cancellation.requested() {
+            return Ok((!opened_here).then_some(acp::StopReason::Cancelled));
+        }
+        if let Some(warning) = session.mcp_warning.lock().unwrap().take() {
+            let update = acp::SessionUpdate::AgentMessageChunk(acp::ContentChunk::new(
+                acp::ContentBlock::Text(acp::TextContent::new(warning)),
+            ));
+            connection.send_notification(acp::SessionNotification::new(id.clone(), update))?;
+        }
+        if has_restored_inputs {
+            // Keep the new input out of core's queue until restored work settles.
+            submitter.submit(Op::RunQueue);
+        }
     }
     while let Some(message) = active.restored.pop_front() {
         if drain_turn(active, None, Some(message), id, session, connection)
@@ -581,10 +597,13 @@ async fn prompt_active(
             return Ok(None);
         }
     }
-    if session.cancellation.lock().unwrap().requested() {
-        return Ok(Some(acp::StopReason::Cancelled));
-    }
-    let turn_id = submitter.user_input(text);
+    let turn_id = {
+        let cancellation = session.cancellation.lock().unwrap();
+        if cancellation.requested() {
+            return Ok((!opened_here || has_restored_inputs).then_some(acp::StopReason::Cancelled));
+        }
+        submitter.user_input(text)
+    };
     drain_turn(active, Some(turn_id), None, id, session, connection).await
 }
 
