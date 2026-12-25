@@ -862,12 +862,14 @@ fn lead_path(args: &str, cwd: &Path) -> Option<String> {
 }
 
 /// A tool's whole input, as the Ctrl+O view's open call shows it: the
-/// summary's field first, then every other argument as `key: value`, so
-/// calls that differ past their lead field read apart.
+/// summary's field first, then every other argument as `key: value` in key
+/// order, so calls that differ past their lead field read apart.
 fn every_arg(args: &str) -> String {
-    let Ok(Value::Object(fields)) = serde_json::from_str::<Value>(args) else {
+    let Ok(Value::Object(mut fields)) = serde_json::from_str::<Value>(args) else {
         return args.trim().to_owned();
     };
+    fields.sort_keys();
+    fields.values_mut().for_each(Value::sort_all_objects);
     let lead = lead_field(&fields);
     let mut rows: Vec<String> = lead
         .map(|(_, value)| value.to_owned())
@@ -890,7 +892,7 @@ fn every_arg(args: &str) -> String {
 
 /// The field that says what a call is about (command/path/pattern/…),
 /// the first of them a call carries as a string.
-fn lead_field(fields: &serde_json::Map<String, Value>) -> Option<(&'static str, &str)> {
+pub(crate) fn lead_field(fields: &serde_json::Map<String, Value>) -> Option<(&'static str, &str)> {
     [
         "command",
         "cmd",
@@ -906,7 +908,7 @@ fn lead_field(fields: &serde_json::Map<String, Value>) -> Option<(&'static str, 
 }
 
 /// Flatten whitespace and clip to `max` chars, appending `…` on overflow.
-fn one_line_clip(s: &str, max: usize) -> String {
+pub(crate) fn one_line_clip(s: &str, max: usize) -> String {
     toolcard::clip_text(&one_line(s), max)
 }
 

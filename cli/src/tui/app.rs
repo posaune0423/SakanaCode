@@ -22,6 +22,8 @@ mod stream;
 mod tool;
 mod tool_view;
 mod transcript;
+
+pub(crate) use transcript::{lead_field, one_line_clip};
 mod usage;
 
 use std::path::PathBuf;

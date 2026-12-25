@@ -4,6 +4,7 @@
 //!   resume [ID]        → reopen a past session; no id opens the picker.
 //!                        `--fork` opens a copy of it instead.
 //!   exec [PROMPT] / -p → one headless turn; prompt from stdin when piped.
+//!   acp               → serve the Agent Client Protocol over stdio.
 //!   login [--manual]   → store an API key on this machine.
 //!   logout             → remove the stored API key.
 //!   module list|check  → inspect middleware / validate Wasm (middleware + engine).
@@ -17,6 +18,7 @@
 //!   --engine <engine>  → agent loop: `builtin` or a wasm engine manifest,
 //!                        imported exactly like the GUI's engine selector.
 
+mod acp;
 mod cli;
 mod doctor;
 mod headless;
@@ -116,6 +118,9 @@ async fn run(args: Cli) -> Result<()> {
     })?;
 
     match command {
+        Some(Command::Acp) => {
+            acp::run(client, mode, allow_network, engine, open_store(false)).await
+        }
         Some(Command::Exec { prompt }) => {
             headless::run(
                 cwd,

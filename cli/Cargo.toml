@@ -26,6 +26,7 @@ path = "src/main.rs"
 keychain = ["sakanacode-core/keychain"]
 
 [dependencies]
+agent-client-protocol = { version = "5.10.0", features = ["stdio"] }
 sakanacode-core = { path = "../core", version = "0.2.1" }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time", "io-std", "io-util", "signal", "process"] }
 anyhow = "1"
@@ -51,6 +52,7 @@ tar = "0.4"
 [dev-dependencies]
 tempfile = "3"
 minisign = "0.10"
+tokio = { version = "1", features = ["net"] }
 
 [target.'cfg(unix)'.dependencies]
 terminal-colorsaurus = "1"

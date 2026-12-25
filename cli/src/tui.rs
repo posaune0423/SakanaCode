@@ -6,6 +6,8 @@
 //! ([`app::App`]) is the same in-process seam the Tauri GUI drives.
 
 mod app;
+
+pub(crate) use app::{lead_field, one_line_clip};
 mod banner;
 mod editor;
 mod edits;
