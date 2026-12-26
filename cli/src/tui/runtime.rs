@@ -37,6 +37,8 @@ use crate::spawn::{self, ClientSettings};
 /// instead of copied into the login and mode-change arms.
 struct Runtime {
     app: App,
+    /// The prompt to submit on the first pass of the loop (`-i`).
+    first_prompt: Option<String>,
     convo: Conversation,
     screen: Screen,
     /// The alternate screen while the Ctrl+O view is open.
@@ -164,6 +166,13 @@ impl Runtime {
         // starts. Refresh before handling input so a completed list is
         // available to both the palette and command dispatch.
         self.app.set_ext_cmds(self.convo.ext_cmds());
+        // Taken, so nothing later in the loop can send it again. The pass ends
+        // here: the next event could replace the request a `/login` made.
+        if let Some(prompt) = self.first_prompt.take() {
+            self.app.set_composer(prompt.trim().to_owned());
+            self.app.submit();
+            return Flow::Continue;
+        }
         tokio::select! {
             maybe_term = self.term_rx.recv() => match maybe_term {
                 Some(ev) => {
@@ -566,6 +575,13 @@ pub(super) async fn run(
     resume: super::Resume,
     store: Arc<SessionStore>,
 ) -> Result<()> {
+    // The UI can start with either one redirected, and would then run a turn
+    // that nobody can see or stop.
+    if matches!(resume, super::Resume::Prompt(_))
+        && !(std::io::stdin().is_terminal() && std::io::stdout().is_terminal())
+    {
+        anyhow::bail!("`-i` needs a terminal for input and output; use `-p` to pipe or redirect");
+    }
     // First, so the least type-ahead is lost to the terminal query.
     theme::init();
     let ready_client = super::client(&settings).ok();
@@ -723,9 +739,14 @@ pub(super) async fn run(
     for note in &middleware_notes {
         app.note(note.clone());
     }
+    let first_prompt = match resume {
+        super::Resume::Prompt(prompt) => Some(prompt),
+        _ => None,
+    };
 
     let mut rt = Runtime {
         app,
+        first_prompt,
         convo,
         screen,
         alt: None,

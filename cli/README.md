@@ -8,6 +8,7 @@ for a walkthrough or [Support](../SUPPORT.md) for help and bug reports.
 
 ```bash
 sakana                        # launch the interactive terminal UI (TUI)
+sakana -i "fix the tests"     # launch the TUI and submit a first prompt
 sakana resume                 # pick a past session in this workspace to reopen
 sakana resume --last          # reopen the most recently active session
 sakana resume "flaky hunt"    # reopen a session by its /rename name or short ID
@@ -104,6 +105,7 @@ sakana exec "generate release notes" --json -o RELEASE_NOTES.md
 | Flag | Description |
 | --- | --- |
 | `-p, --prompt [PROMPT]` | Run one prompt headlessly and exit (shorthand for `exec`) |
+| `-i, --prompt-interactive <PROMPT>` | Start the TUI on a new session and submit `PROMPT` first (not with `-p` or a subcommand) |
 | `-C, --cwd <DIR>` (alias: `--cd`) | Working directory for the session |
 | `--model <NAME>` | Override the model for this run (over `SAKANA_MODEL`) |
 | `--effort <NAME>` | Override reasoning effort (`high`, `xhigh`; over `SAKANA_REASONING_EFFORT`) |

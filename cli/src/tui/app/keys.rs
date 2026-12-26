@@ -273,7 +273,9 @@ impl App {
         }
     }
 
-    pub(super) fn submit(&mut self) {
+    /// Send the composer's text: a prompt to the session, or a slash command.
+    /// Blank text is not sent.
+    pub fn submit(&mut self) {
         let text = self.composer.expanded().trim().to_string();
         if text.is_empty() {
             return;

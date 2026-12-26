@@ -3,7 +3,8 @@
 //! agent logic.
 //!
 //! Current surface:
-//!   - `(none)`                      → interactive terminal UI.
+//!   - `(none)`                      → interactive terminal UI; `-i <PROMPT>`
+//!     submits a first prompt.
 //!   - `resume [ID] [--last]`        → reopen a past session (picker with no
 //!     id); `--fork` opens a copy of it.
 //!   - `exec [PROMPT]` / `-p`        → one headless turn; stdin when piped.
@@ -38,7 +39,7 @@ use clap::{Parser, Subcommand, ValueEnum};
     version = crate::update::VERSION,
     about = "Sakana Code — a coding agent in your terminal.",
     disable_help_subcommand = true,
-    after_help = "EXAMPLES:\n  sakana                       launch the terminal UI\n  sakana resume                pick a past session to reopen\n  sakana resume --last         reopen the most recent session\n  sakana resume \"flaky hunt\"    reopen a session by its /rename name\n  sakana resume --last --fork  continue in a copy of the last session\n  sakana exec \"fix the tests\"   run one prompt headlessly\n  echo \"prompt\" | sakana -p    pipe a prompt in\n  sakana exec … --json          machine-readable event stream\n  sakana --engine <manifest>   run on a wasm engine module\n  sakana module list            middleware modules + load status\n  sakana module check <path>    validate one module (middleware or engine)\n  sakana module new @me/guard --kind middleware --language rust --hooks model.before_call\n  sakana module build --all     rebuild configured plugin artifacts\n  sakana login                 sign in and store an API key\n  sakana doctor                check config + auth\n  sakana update                install the latest release"
+    after_help = "EXAMPLES:\n  sakana                       launch the terminal UI\n  sakana -i \"fix the tests\"    launch it with a first prompt\n  sakana resume                pick a past session to reopen\n  sakana resume --last         reopen the most recent session\n  sakana resume \"flaky hunt\"    reopen a session by its /rename name\n  sakana resume --last --fork  continue in a copy of the last session\n  sakana exec \"fix the tests\"   run one prompt headlessly\n  echo \"prompt\" | sakana -p    pipe a prompt in\n  sakana exec … --json          machine-readable event stream\n  sakana --engine <manifest>   run on a wasm engine module\n  sakana module list            middleware modules + load status\n  sakana module check <path>    validate one module (middleware or engine)\n  sakana module new @me/guard --kind middleware --language rust --hooks model.before_call\n  sakana module build --all     rebuild configured plugin artifacts\n  sakana login                 sign in and store an API key\n  sakana doctor                check config + auth\n  sakana update                install the latest release"
 )]
 pub struct Cli {
     /// Override the model for this run (over SAKANA_MODEL).
@@ -101,6 +102,11 @@ pub struct Cli {
         default_missing_value = "-"
     )]
     pub prompt: Option<String>,
+
+    /// Start the terminal UI on a new session and submit this prompt first.
+    /// Cannot be combined with `-p` or a subcommand.
+    #[arg(short = 'i', long, value_name = "PROMPT", conflicts_with = "prompt")]
+    pub prompt_interactive: Option<String>,
 
     /// Machine-readable output: the codex-schema event stream for `exec` /
     /// `-p`, and a JSON array for `module list`.
@@ -266,14 +272,21 @@ pub enum PermissionMode {
 
 impl Cli {
     /// Parse `std::env::args`, exiting (via clap) on `--help`/`--version`/
-    /// errors — and on `-p` combined with a subcommand, which clap cannot
-    /// express as a conflict itself.
+    /// errors — and on `-p` or `-i` combined with a subcommand, which clap
+    /// cannot express as a conflict itself.
     pub fn parse_args() -> Self {
         let args = Self::parse();
         if args.prompt.is_some() && args.command.is_some() {
             clap::Error::raw(
                 clap::error::ErrorKind::ArgumentConflict,
                 "'-p/--prompt' cannot be combined with a subcommand; use `exec` directly\n",
+            )
+            .exit();
+        }
+        if args.prompt_interactive.is_some() && args.command.is_some() {
+            clap::Error::raw(
+                clap::error::ErrorKind::ArgumentConflict,
+                "'-i/--prompt-interactive' cannot be combined with a subcommand\n",
             )
             .exit();
         }
@@ -461,6 +474,27 @@ mod tests {
         // cannot express a conflict against the subcommand slot).
         let both = parse(&["-p", "hello", "doctor"]);
         assert!(both.prompt.is_some() && both.command.is_some());
+    }
+
+    /// `-i` needs a prompt and excludes `-p`. A bare word is still a
+    /// subcommand, so a mistyped one is caught rather than sent as a prompt.
+    #[test]
+    fn a_first_prompt_for_the_tui() {
+        let r = parse(&["-i", "fix it"]);
+        assert_eq!(r.prompt_interactive.as_deref(), Some("fix it"));
+        assert!(r.command.is_none() && r.prompt.is_none());
+        assert!(try_parse(&["-i"]).is_err());
+        assert_eq!(
+            try_parse(&["-i", "a", "-p", "b"]).unwrap_err().kind(),
+            ErrorKind::ArgumentConflict
+        );
+        // Parses, but `parse_args` rejects it, as for `-p`.
+        let both = parse(&["-i", "a", "resume"]);
+        assert!(both.prompt_interactive.is_some() && both.command.is_some());
+
+        let typo = try_parse(&["exce"]).unwrap_err();
+        assert_eq!(typo.kind(), ErrorKind::InvalidSubcommand);
+        assert!(typo.to_string().contains("'exec'"), "{typo}");
     }
 
     /// `resume` takes an optional id OR `--last`, never both — an explicit

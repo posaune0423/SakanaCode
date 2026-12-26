@@ -140,11 +140,14 @@ sakana logout            # 保存されている API キーを削除
 ```sh
 sakana                        # カレントディレクトリで対話型 TUI を起動
 sakana -C /path/to/repo       # 指定したワークスペースで対話型 TUI を起動
+sakana -i "テストを直して"    # 対話型 TUI を起動し、最初のプロンプトを送信
 sakana resume                 # このワークスペースの過去セッション選択一覧を開く
 sakana resume --last          # 最も新しいセッションを直接再開
 sakana resume "auth refactor" # /rename で付けた名前や短縮セッション ID で直接再開
 sakana resume --last --fork   # セッション（名前・ID・--last で指定）のコピーで続行。元のセッションはそのまま
 ```
+
+`-i` にスキルなどのミドルウェアが提供するコマンドを渡すと、準備が間に合わず不明なコマンドと表示されることがあるため、その場合は起動後のセッションで入力し直してください。
 
 プロジェクトディレクトリ内で作成されたセッションの会話ログは、そのプロジェクト配下（`<project>/.sakana/sessions/`）に保存され、CLI とデスクトップアプリの間で相互に再開できます。
 
@@ -248,6 +251,7 @@ cat prompt.txt | sakana exec -
 | オプション | 説明 |
 | --- | --- |
 | `-p, --prompt [PROMPT]` | ヘッドレスで 1 プロンプトを実行して終了（省略時または `-` で標準入力から読み取り） |
+| `-i, --prompt-interactive <PROMPT>` | 新しいセッションで対話型 TUI を起動し、最初に `PROMPT` を送信（`-p` やサブコマンドとは併用不可） |
 | `-C, --cwd <DIR>`（別名: `--cd`） | セッションの作業ディレクトリを指定 |
 | `--model <NAME>` | 使用するモデルを指定（環境変数 `SAKANA_MODEL` より優先） |
 | `--effort <NAME>` | 推論エフォートを指定: `high`, `xhigh`（環境変数 `SAKANA_REASONING_EFFORT` より優先） |

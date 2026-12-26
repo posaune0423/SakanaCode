@@ -103,6 +103,8 @@ pub(crate) fn spawn_quota_query() -> oneshot::Receiver<Quota> {
 pub enum Resume {
     /// Start a new session — the default.
     Fresh,
+    /// Start a new session and submit this as its first prompt (`-i`).
+    Prompt(String),
     /// Reopen this exact session, replaying its transcript into the view.
     Session(String),
     /// Open a copy of this session (`resume --fork`), made once the launch

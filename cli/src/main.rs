@@ -1,6 +1,7 @@
 //! sakana entrypoint — a THIN surface over sakanacode-core; this crate owns no
 //! agent logic. Current surface:
-//!   (none)             → interactive terminal UI (chat).
+//!   (none)             → interactive terminal UI (chat); `-i <PROMPT>` submits
+//!                        a first prompt.
 //!   resume [ID]        → reopen a past session; no id opens the picker.
 //!                        `--fork` opens a copy of it instead.
 //!   exec [PROMPT] / -p → one headless turn; prompt from stdin when piped.
@@ -211,7 +212,8 @@ async fn run(args: Cli) -> Result<()> {
                 allow_network,
                 client,
                 engine,
-                tui::Resume::Fresh,
+                args.prompt_interactive
+                    .map_or(tui::Resume::Fresh, tui::Resume::Prompt),
                 open_store(args.json),
             )
             .await
